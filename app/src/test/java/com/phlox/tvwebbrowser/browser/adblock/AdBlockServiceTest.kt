@@ -8,7 +8,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -71,8 +73,8 @@ class AdBlockServiceTest {
         scope.cancel()
     }
 
-    private fun service(language: String = "en") = AdBlockService(dir, scope, AppContext.provideConfig(), { psl }, fetcher,
-        { time }, language)
+    private fun service(language: String = "en", directory: File = dir) = AdBlockService(directory, scope,
+        AppContext.provideConfig(), { psl }, fetcher, { time }, language)
 
     private fun AdBlockService.blocks(url: String, page: String = "https://example.com/"): Boolean {
         val e = engine ?: return false
@@ -80,12 +82,20 @@ class AdBlockServiceTest {
             page.substringAfter("://").substringBefore('/'), ResourceType.SCRIPT) == MatchResult.BLOCK
     }
 
-    private fun started(language: String = "en") = service(language).also { runBlocking { it.initialize() } }
+    private fun started(language: String = "en", directory: File = dir) = service(language, directory).also {
+        runBlocking {
+            it.initialize()
+            //the lists of uBlock Origin are the defaults now; the tests use their own EasyList fixtures
+            FilterListCatalog.ublock.forEach { list -> it.setListEnabled(list.id, false).join() }
+            it.setListEnabled(FilterListCatalog.EASYLIST, true).join()
+            it.setListEnabled(FilterListCatalog.EASYPRIVACY, true).join()
+        }
+    }
+
 
     @Test
     fun firstStartDownloadsTheDefaultListsAndBuildsTheEngine() = runBlocking {
         val s = started()
-        assertNull(s.engine)
         assertTrue(s.update(force = false))
         assertEquals(setOf(easyList, easyPrivacy), fetcher.fetched.toSet())
         assertTrue(s.blocks("https://ads.example.net/a.js"))
@@ -100,9 +110,11 @@ class AdBlockServiceTest {
 
     @Test
     fun regionalListOfTheLanguageIsOnByDefault() = runBlocking {
-        val s = started(language = "ru")
-        assertTrue(s.status.value.lists.first { it.id == "ruadlist" }.enabled)
-        assertFalse(started(language = "en").status.value.lists.first { it.id == "ruadlist" }.enabled)
+        //each language in its own directory: the store of the first would enable its list for the second
+        val ru = started(language = "ru", directory = File(temp.root, "ru"))
+        assertTrue(ru.status.value.lists.first { it.id == "ruadlist" }.enabled)
+        val en = started(language = "en", directory = File(temp.root, "en"))
+        assertFalse(en.status.value.lists.first { it.id == "ruadlist" }.enabled)
     }
 
     @Test
@@ -211,7 +223,8 @@ class AdBlockServiceTest {
     fun anHtmlPageIsNotAList() = runBlocking {
         fetcher.lists[easyList] = "<!DOCTYPE html><html>Sign in to the Wi-Fi</html>"
         val s = started()
-        assertFalse(s.update(force = false))
+        //the download of the enable failed: the list is not in the engine, the others still are
+        assertTrue(s.status.value.lists.first { it.id == FilterListCatalog.EASYLIST }.failed)
         assertFalse(s.blocks("https://ads.example.net/a.js"))
         assertTrue(s.blocks("https://tracker.example.org/t.js"))
     }
@@ -226,5 +239,42 @@ class AdBlockServiceTest {
         assertFalse(old.exists())
         assertFalse(prefs.contains(AdBlockService.OLD_LIST_URL_KEY))
         assertFalse(prefs.contains(AdBlockService.OLD_LAST_UPDATE_KEY))
+    }
+
+    @Test
+    fun includesOfAListAreExpandedBeforeTheBuild() = runBlocking {
+        fetcher.lists[easyList] = "! Title: EasyList\n!#include sub.txt\n||outer.example.com^\n"
+        fetcher.lists["https://easylist.to/easylist/sub.txt"] = "||inner.example.com^\n"
+        val s = started()
+        assertTrue(s.update(force = true))
+        assertTrue(s.blocks("https://inner.example.com/a.js"))
+        assertTrue(s.blocks("https://outer.example.com/a.js"))
+    }
+
+    @Test
+    fun aFailedIncludeAbortsTheUpdateOfTheList() = runBlocking {
+        fetcher.lists[easyList] = "! Title: EasyList\n!#include missing.txt\n||outer.example.com^\n"
+        val s = started()
+        assertFalse(s.update(force = true))
+        //the list was not replaced: its filters are not in the engine (the other lists still are)
+        assertFalse(s.blocks("https://outer.example.com/a.js"))
+    }
+
+    @Test
+    fun userFiltersAreCompiledAndRebuildOnSameSizeRewrites() = runBlocking {
+        val s = started()
+        assertTrue(s.update(force = true))
+        //a line that is not a filter is refused
+        assertFalse(s.addUserFilter("not a filter"))
+        assertTrue(s.addUserFilter("||mine.example.com^"))
+        withTimeout(10_000) { s.status.first { it.userFilters == listOf("||mine.example.com^") } }
+        assertTrue(s.blocks("https://mine.example.com/a.js"))
+        //a rewrite of the same length rebuilds the engine: the fingerprint hashes the content
+        s.removeUserFilter("||mine.example.com^")
+        withTimeout(10_000) { s.status.first { it.userFilters.isEmpty() } }
+        assertTrue(s.addUserFilter("||yours.example.org^"))
+        withTimeout(10_000) { s.status.first { it.userFilters == listOf("||yours.example.org^") } }
+        assertTrue(s.blocks("https://yours.example.org/a.js"))
+        assertFalse(s.blocks("https://mine.example.com/a.js"))
     }
 }
