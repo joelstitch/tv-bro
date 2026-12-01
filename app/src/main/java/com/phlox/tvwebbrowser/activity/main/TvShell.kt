@@ -70,6 +70,7 @@ import com.phlox.tvwebbrowser.webengine.findInPage
 import com.phlox.tvwebbrowser.webengine.mediaPlayback
 import com.phlox.tvwebbrowser.webengine.MediaState
 import com.phlox.tvwebbrowser.webengine.PageVideosSupport
+import com.phlox.tvwebbrowser.webengine.webview.WebViewWebEngine
 import com.phlox.tvwebbrowser.webengine.MediaCommand
 import com.phlox.tvwebbrowser.activity.main.view.PlayerScreenView
 import com.phlox.tvwebbrowser.activity.main.view.PlayerPanelView
@@ -558,6 +559,16 @@ class TvShell(private val host: BrowserShell.Host) : BrowserShell, ActionBar.Cal
             PopupMenuView.Item(R.drawable.ic_search, activity.getString(R.string.find_in_page)) { showFindInPage() },
             PopupMenuView.Item(R.drawable.ic_history, activity.getString(R.string.history)) { showHistory() }
         )
+        //the element picker picks on web pages of the WebView engine only
+        val tab = controller.currentTab.value
+        val pageUrl = tab?.webEngine?.url
+        if (AppContext.provideConfig().adBlockEnabled && tab != null &&
+            tab.webEngine.getWebEngineName() == WebViewWebEngine.ENGINE_NAME &&
+            pageUrl?.startsWith("http") == true) {
+            items += PopupMenuView.Item(R.drawable.ic_ad_block, activity.getString(R.string.block_element_title)) {
+                tab.webEngine.startElementPicker()
+            }
+        }
         if (policy.sendToTv) {
             items += PopupMenuView.Item(R.drawable.ic_devices, activity.getString(R.string.send_title)) { showSendScreen() }
         }

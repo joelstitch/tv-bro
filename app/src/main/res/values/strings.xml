@@ -813,4 +813,19 @@
     <string name="settings_kids_add_site_hint" translatable="false">example.com</string>
     <string name="settings_kids_add_site_invalid">This is not an address of a site</string>
     <string name="settings_kids_site_added">%s is allowed</string>
+    <string name="block_element_title">Block element</string>
+    <string name="block_element_create">Create</string>
+    <string name="block_element_pick_matches_unknown">blocks this request</string>
+    <plurals name="block_element_pick_matches">
+        <item quantity="one">%d match</item>
+        <item quantity="other">%d matches</item>
+    </plurals>
+    <string name="settings_my_filters">My filters</string>
+    <string name="settings_my_filters_summary">The filters you made with the element picker or typed in</string>
+    <string name="settings_my_filters_add">Add a filter</string>
+    <string name="settings_my_filters_add_hint" translatable="false">example.com##.ad</string>
+    <string name="settings_my_filters_add_invalid">This is not a filter</string>
+    <string name="settings_my_filters_added">The filter was added</string>
+    <string name="settings_my_filters_remove">Remove</string>
+    <string name="settings_filter_list_ublock">The filters of uBlock Origin</string>
 </resources>

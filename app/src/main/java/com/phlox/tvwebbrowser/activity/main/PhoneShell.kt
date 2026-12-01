@@ -133,6 +133,8 @@ class PhoneShell(private val host: BrowserShell.Host) : BrowserShell {
 
         override fun findInPage() = showFindInPage()
 
+        override fun blockElement() = controller.currentTab.value?.webEngine?.startElementPicker()
+
         override fun bookmarkPage() {
             activity.lifecycleScope.launch {
                 val page = BookmarksNavigator.PageInfo.of(controller.currentTab.value) ?: return@launch

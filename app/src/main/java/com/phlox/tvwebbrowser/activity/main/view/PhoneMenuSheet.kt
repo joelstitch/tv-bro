@@ -32,6 +32,8 @@ class PhoneMenuSheet @JvmOverloads constructor(
         fun bookmarkPage()
         /** Opens the find bar of the page */
         fun findInPage()
+        /** Starts the element picker of the ad blocker on the page shown */
+        fun blockElement()
         fun showHistory()
         fun showBookmarks()
         fun showDownloads()
@@ -62,6 +64,7 @@ class PhoneMenuSheet @JvmOverloads constructor(
         onRow(vb.llIncognito) { callback?.toggleIncognitoMode() }
         onRow(vb.llBookmark) { callback?.bookmarkPage() }
         onRow(vb.llFindInPage) { callback?.findInPage() }
+        onRow(vb.llBlockElement) { callback?.blockElement() }
         onRow(vb.llHistory) { callback?.showHistory() }
         onRow(vb.llBookmarks) { callback?.showBookmarks() }
         onRow(vb.llDownloads) { callback?.showDownloads() }
@@ -107,6 +110,8 @@ class PhoneMenuSheet @JvmOverloads constructor(
         vb.llForward.alpha = if (state.canGoForward) 1f else DISABLED_ALPHA
         vb.vSiteSettings.visibility = if (state.host.isEmpty()) GONE else VISIBLE
         vb.vSiteSettings.render(state)
+        //the element picker picks on web pages, and only when ads are blocked (the menu stays the same otherwise)
+        vb.llBlockElement.visibility = if (state.adBlockEnabled && state.url.startsWith("http")) VISIBLE else GONE
     }
 
     fun show() {

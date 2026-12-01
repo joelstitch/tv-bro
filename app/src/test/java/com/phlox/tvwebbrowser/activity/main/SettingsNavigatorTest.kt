@@ -102,6 +102,9 @@ class SettingsNavigatorTest {
             filterListUpdates++
             return true
         }
+        override val userFilters: List<String> get() = emptyList()
+        override fun addUserFilter(text: String): Boolean = false
+        override fun removeUserFilter(text: String) {}
         override var pageVideoHint = false
         override var builtInPlayerByDefault = true
         override var interfaceMode = Config.InterfaceMode.AUTO

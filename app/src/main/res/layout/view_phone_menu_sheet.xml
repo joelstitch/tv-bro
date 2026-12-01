@@ -96,6 +96,13 @@ the settings of the current site, then History, Bookmarks, Downloads and Setting
         <View style="@style/Widget.TVBro.MenuSeparator" />
         <LinearLayout
             style="@style/Widget.TVBro.PhoneMenuRow"
+            android:id="@+id/llBlockElement">
+          <ImageView style="@style/Widget.TVBro.PhoneMenuIcon" android:src="@drawable/ic_ad_block" />
+          <TextView style="@style/Widget.TVBro.Text.PhoneMenuItem" android:text="@string/block_element_title" />
+        </LinearLayout>
+        <View style="@style/Widget.TVBro.MenuSeparator" />
+        <LinearLayout
+            style="@style/Widget.TVBro.PhoneMenuRow"
             android:id="@+id/llHistory">
           <ImageView style="@style/Widget.TVBro.PhoneMenuIcon" android:src="@drawable/ic_history" />
           <TextView style="@style/Widget.TVBro.Text.PhoneMenuItem" android:text="@string/history" />

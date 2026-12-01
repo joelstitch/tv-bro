@@ -56,6 +56,7 @@ class SettingsNavigator(
         SEARCH_ENGINE, SEARCH_URL, SEARCH_SUGGESTIONS, SEARCH_SUGGEST_URL, HOME_PAGE, HOME_PAGE_URL, HOME_PAGE_LINKS, HOME_PAGE_BOOKMARKS_FOLDER,
         CHANNEL_BOOKMARKS, CHANNEL_BOOKMARKS_SOURCE, CHANNEL_TABS, CHANNEL_DOWNLOADS,
         SITE_VIEW, USER_AGENT, USER_AGENT_STRING, AUTOPLAY, AD_BLOCK, TRACKING_PROTECTION, FILTER_LIST, REGIONAL_LIST, CUSTOM_LIST, UPDATE_LISTS, VIDEO_PLAYER, VIDEO_HINT,
+        MY_FILTER, MY_FILTER_TEXT,
         INTERFACE, THEME, DARKENING, KEEP_SCREEN_ON, MATCH_FRAME_RATE,
         CURSOR_POINTER, CURSOR_SPEED, CURSOR_ACCELERATION, JOYSTICK, SHORTCUT,
         CLEAR_DATA, ENGINE_DEBUG, HISTORY_RETENTION, DOWNLOAD_FOLDER, PROXY, PROXY_TYPE, PROXY_HOST, PROXY_PORT, PROXY_USERNAME, PROXY_PASSWORD, DNS, DNS_URL,
@@ -120,7 +121,7 @@ class SettingsNavigator(
     /** The lists of the catalog, the user's own list (when it has an address) and their updates */
     data class FilterLists(
         val lists: List<FilterList>, val customUrl: String, val custom: FilterList?, val updating: Boolean,
-        val lastUpdate: Long, val skipped: Int
+        val lastUpdate: Long, val skipped: Int, val userFilters: List<String> = emptyList()
     )
 
     /** What the update check found; [newVersion] is null when the app is up to date */
@@ -189,6 +190,12 @@ class SettingsNavigator(
         fun setCustomFilterList(url: String)
         /** Downloads all enabled lists; false when one could not be downloaded */
         suspend fun updateFilterLists(): Boolean
+        /** The filters of the user themselves ([FilterListCatalog.USER]), in their order */
+        val userFilters: List<String>
+        /** Adds the [text] to the filters of the user; whether it was a filter the app can apply */
+        fun addUserFilter(text: String): Boolean
+        /** Removes the [text] from the filters of the user */
+        fun removeUserFilter(text: String)
         /** Fullscreen videos go to the built-in player by themselves, unless a site chose otherwise (TV only) */
         var builtInPlayerByDefault: Boolean
         /** A hint about a found video that starts to play in the page (TV only) */
@@ -471,6 +478,8 @@ class SettingsNavigator(
     private var allowedSites: Map<String, Long> = emptyMap()
     /** The text of Add a site, kept until its button adds it */
     private var siteToAdd = ""
+    /** The text of the filter to add, kept while the user types it */
+    private var myFilterToAdd = ""
     /** The site of the search engine is asked for the address of its suggestions */
     private var detectingSuggestUrl = false
     /** Custom URL was chosen and no address is typed yet */
@@ -742,6 +751,7 @@ class SettingsNavigator(
                 kids.siteListUrl = value
             }
             Key.KIDS_ADD_SITE -> if (value != siteToAdd) siteToAdd = value else return
+            Key.MY_FILTER_TEXT -> if (value != myFilterToAdd) myFilterToAdd = value else return
             Key.KIDS_NAME -> {
                 val kids = store.kidsProfile ?: return
                 if (value.trim() == kids.name) return
@@ -888,6 +898,22 @@ class SettingsNavigator(
                         host.showMessage(R.drawable.ic_check, context.getString(R.string.settings_kids_site_added, site))
                         render()
                     }
+                }
+                Key.MY_FILTER_TEXT -> {
+                    val text = myFilterToAdd
+                    if (text.isEmpty()) return
+                    if (!store.addUserFilter(text)) {
+                        host.showMessage(R.drawable.ic_warning, string(R.string.settings_my_filters_add_invalid))
+                        return
+                    }
+                    myFilterToAdd = ""
+                    host.showMessage(R.drawable.ic_check, string(R.string.settings_my_filters_added))
+                    render()
+                }
+                Key.MY_FILTER -> {
+                    val filter = (row as? Row.Action)?.item ?: return
+                    store.removeUserFilter(filter)
+                    render()
                 }
                 Key.KIDS_ALLOWED_SITE -> {
                     val kids = store.kidsProfile ?: return
@@ -1156,7 +1182,10 @@ class SettingsNavigator(
         }
         val sections = arrayListOf(Section(string(R.string.settings_group_site_view), siteView),
             Section(string(R.string.settings_group_ad_blocking), adBlock))
-        if (store.adBlockEnabled) sections += Section(string(R.string.settings_group_filter_lists), filterListRows())
+        if (store.adBlockEnabled) {
+            sections += Section(string(R.string.settings_group_filter_lists), filterListRows())
+            sections += Section(string(R.string.settings_my_filters), myFilterRows())
+        }
         //the built-in player and its hint are on TV only
         if (tvUi) {
             sections += Section(string(R.string.settings_group_videos), listOf(
@@ -1174,6 +1203,12 @@ class SettingsNavigator(
     private fun filterListRows(): List<Row> {
         val state = store.filterLists
         val rows = ArrayList<Row>()
+        //the lists of uBlock Origin, on by default (their titles come from the catalog)
+        for (info in FilterListCatalog.ublock) {
+            val list = state.lists.firstOrNull { it.id == info.id } ?: continue
+            rows += Row.Toggle(Key.FILTER_LIST, list.title, string(R.string.settings_filter_list_ublock),
+                list.enabled, item = info.id)
+        }
         for ((id, what) in listOf(FilterListCatalog.EASYLIST to R.string.settings_filter_list_ads,
                 FilterListCatalog.EASYPRIVACY to R.string.settings_filter_list_trackers)) {
             val list = state.lists.firstOrNull { it.id == id } ?: continue
@@ -1195,6 +1230,17 @@ class SettingsNavigator(
         rows += Row.Action(Key.UPDATE_LISTS, string(R.string.settings_update_filter_lists),
             if (state.skipped > 0) context.getString(R.string.settings_filter_lists_skipped, updated, state.skipped) else updated,
             string(R.string.update))
+        return rows
+    }
+
+    /** Add a filter, then the filters of the user, each with Remove */
+    private fun myFilterRows(): List<Row> {
+        val rows = arrayListOf<Row>(Row.Field(Key.MY_FILTER_TEXT, string(R.string.settings_my_filters_add),
+            string(R.string.settings_my_filters_summary), myFilterToAdd, string(R.string.settings_my_filters_add_hint),
+            action = string(R.string.add)))
+        for (filter in store.userFilters) {
+            rows += Row.Action(Key.MY_FILTER, filter, null, string(R.string.settings_my_filters_remove), item = filter)
+        }
         return rows
     }
 

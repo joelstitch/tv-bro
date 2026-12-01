@@ -317,6 +317,14 @@ class AppSettingsStore(
 
     override suspend fun updateFilterLists(): Boolean = adblock.update(force = true)
 
+    override val userFilters: List<String> get() = adblock.status.value.userFilters
+
+    override fun addUserFilter(text: String): Boolean = adblock.addUserFilter(text)
+
+    override fun removeUserFilter(text: String) {
+        adblock.removeUserFilter(text)
+    }
+
     private fun filterListsOf(status: AdBlockService.Status): SettingsNavigator.FilterLists {
         fun of(list: AdBlockService.ListState) = SettingsNavigator.FilterList(list.id, list.title, list.enabled,
             FilterListCatalog.find(list.id)?.isRegional ?: false, list.filters, list.lastUpdate, list.failed)
@@ -325,6 +333,7 @@ class AppSettingsStore(
             customUrl = status.customUrl,
             custom = status.lists.firstOrNull { it.id == FilterListCatalog.CUSTOM }?.let(::of),
             updating = status.updating, lastUpdate = status.lastUpdate, skipped = status.skipped,
+            userFilters = status.userFilters,
         )
     }
 

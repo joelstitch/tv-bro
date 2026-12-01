@@ -83,7 +83,7 @@ class WebViewWebEngine(val tab: BrowserTab) : WebEngine, VirtualCursorSupport, S
 
     private class LostPage(val url: String, val crashed: Boolean)
 
-    override fun getWebEngineName(): String = "WebView"
+    override fun getWebEngineName(): String = ENGINE_NAME
 
     /** Where the pages of the tab keep their data: a profile of WebView of the kids profile or the incognito mode */
     private val profile = WebViewProfiles.of(tab.incognito)
@@ -227,6 +227,10 @@ class WebViewWebEngine(val tab: BrowserTab) : WebEngine, VirtualCursorSupport, S
 
     override fun evaluateJavascript(script: String) {
         webView?.evaluateJavascript(script, null)
+    }
+
+    override fun startElementPicker() {
+        webView?.startElementPicker()
     }
 
     override fun setNetworkAvailable(connected: Boolean) {
@@ -651,6 +655,9 @@ class WebViewWebEngine(val tab: BrowserTab) : WebEngine, VirtualCursorSupport, S
     companion object {
         /** How long a thumbnail waits for the renderer of the page to draw what it has */
         private const val THUMBNAIL_RENDERER_TIMEOUT_MS = 500L
+
+        /** The name of the engine ([WebEngine.getWebEngineName]), also for the menus of the app */
+        const val ENGINE_NAME = "WebView"
 
         init {
             WebEngineFactory.registerProvider(WebEngineProvider("WebView", object : WebEngineProviderCallback {
