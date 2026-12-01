@@ -107,10 +107,34 @@ internal class CosmeticCompiler(private val domainRef: (DomainList) -> Int) {
     /** `#@#selector` without domains: the selector is hidden nowhere */
     private val globalExceptions = HashSet<Int>()
 
+    /** The rules the badfilters disable, as "key/selector/exclusions" (see [triple]) */
+    private val badfilterRules = HashSet<String>()
+    /** The exceptions the badfilters disable */
+    private val badfilterExceptions = HashSet<String>()
+
     fun add(filter: CosmeticFilter) {
         val selector = selectorId(filter.selector)
         val include = filter.domains?.include.orEmpty()
         val exclude = filter.domains?.exclude.orEmpty()
+        if (filter.badfilter) {
+            //a badfilter disables the rule(s) a filter of the same selector and domains would make
+            if (filter.isException) {
+                if (include.isNotEmpty()) {
+                    for (domain in include) badfilterExceptions += triple(Hashing.domain(domain), selector, -1)
+                } else {
+                    badfilterExceptions += triple(0, selector, -1)
+                }
+            } else {
+                val exclusions = if (exclude.isEmpty()) -1 else domainRef(DomainList(emptyList(), exclude))
+                if (include.isNotEmpty()) {
+                    for (domain in include) badfilterRules += triple(Hashing.domain(domain), selector, exclusions)
+                } else {
+                    val key = CosmeticIndex.genericKey(filter.selector)
+                    badfilterRules += triple(key ?: 0, selector, exclusions)
+                }
+            }
+            return
+        }
         if (filter.isException) {
             if (include.isNotEmpty()) {
                 for (domain in include) exceptions += Entry(Hashing.domain(domain), selector, -1)
@@ -128,6 +152,8 @@ internal class CosmeticCompiler(private val domainRef: (DomainList) -> Int) {
         if (key != null) generic += Entry(key, selector, exclusions) else high += Entry(0, selector, exclusions)
     }
 
+    private fun triple(key: Long, selector: Int, exclusions: Int): String = "$key/$selector/$exclusions"
+
     private fun selectorId(selector: String): Int = selectorIds.getOrPut(selector) {
         for (b in selector.toByteArray(Charsets.UTF_8)) pool.add(b)
         offsets.add(pool.size)
@@ -135,11 +161,17 @@ internal class CosmeticCompiler(private val domainRef: (DomainList) -> Int) {
     }
 
     fun build(): CosmeticIndex {
-        fun usable(entries: List<Entry>) = entries.filter { it.selector !in globalExceptions }.sortedBy { it.key }
+        //a badfilter of a global exception (`#@#selector$badfilter`) gives its selector back
+        val global = globalExceptions.filter { triple(0, it, -1) !in badfilterExceptions }.toSet()
+        fun usable(entries: List<Entry>) = entries.filter {
+            it.selector !in global && triple(it.key, it.selector, it.exclusions) !in badfilterRules
+        }.sortedBy { it.key }
         val specificEntries = usable(specific)
         val genericEntries = usable(generic)
         val highEntries = usable(high)
-        val exceptionEntries = exceptions.sortedBy { it.key }
+        val exceptionEntries = exceptions.filter {
+            triple(it.key, it.selector, -1) !in badfilterExceptions
+        }.sortedBy { it.key }
         return CosmeticIndex(
             selectorPool = pool.toArray(), selectorOffsets = offsets.toArray(),
             specificKeys = LongArray(specificEntries.size) { specificEntries[it].key },

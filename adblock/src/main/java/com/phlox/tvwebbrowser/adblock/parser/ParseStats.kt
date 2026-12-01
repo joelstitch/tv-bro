@@ -13,6 +13,12 @@ class ParseStats {
         internal set
     var cosmetic = 0
         internal set
+    /** Scriptlets of uBlock Origin (`##+js(…), `#@#+js(…)`) */
+    var scriptlets = 0
+        internal set
+    /** Procedural cosmetic filters of uBlock Origin (`#?#`, `:has-text(`…) */
+    var procedural = 0
+        internal set
     /** The skipped filters by reason ([SkipReason], `option:<name>` for an unsupported option) */
     val skipped: Map<String, Int> get() = skippedByReason
     val skippedTotal: Int get() = skippedByReason.values.sum()

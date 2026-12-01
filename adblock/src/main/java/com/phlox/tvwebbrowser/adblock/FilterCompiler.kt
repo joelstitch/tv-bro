@@ -7,13 +7,19 @@ import com.phlox.tvwebbrowser.adblock.engine.IndexTable
 import com.phlox.tvwebbrowser.adblock.engine.IntList
 import com.phlox.tvwebbrowser.adblock.engine.LongList
 import com.phlox.tvwebbrowser.adblock.engine.RegexLiterals
+import com.phlox.tvwebbrowser.adblock.engine.RuleCompiler
+import com.phlox.tvwebbrowser.adblock.engine.RuleIndex
 import com.phlox.tvwebbrowser.adblock.engine.Tables
 import com.phlox.tvwebbrowser.adblock.engine.CosmeticCompiler
 import com.phlox.tvwebbrowser.adblock.parser.CosmeticFilter
 import com.phlox.tvwebbrowser.adblock.parser.DomainList
+import com.phlox.tvwebbrowser.adblock.parser.Filter
 import com.phlox.tvwebbrowser.adblock.parser.FilterParser
 import com.phlox.tvwebbrowser.adblock.parser.NetworkFilter
 import com.phlox.tvwebbrowser.adblock.parser.ParseStats
+import com.phlox.tvwebbrowser.adblock.parser.Preprocessor
+import com.phlox.tvwebbrowser.adblock.parser.ProceduralFilter
+import com.phlox.tvwebbrowser.adblock.parser.ScriptletFilter
 import com.phlox.tvwebbrowser.adblock.psl.PublicSuffixList
 
 /**
@@ -21,11 +27,17 @@ import com.phlox.tvwebbrowser.adblock.psl.PublicSuffixList
  * per filter), each with the tokens it could be found by; [build] gives each filter its rarest token and
  * builds the indexes.
  *
- * Element hiding filters go into a [CosmeticIndex][com.phlox.tvwebbrowser.adblock.engine.CosmeticIndex].
+ * Element hiding filters go into a [CosmeticIndex][com.phlox.tvwebbrowser.adblock.engine.CosmeticIndex],
+ * scriptlets and procedural cosmetic filters each into a
+ * [RuleIndex][com.phlox.tvwebbrowser.adblock.engine.RuleIndex].
  *
  * @param keepTexts keep the lines of the filters in the engine ([FilterEngine.filterText]), for tests and debugging
+ * @param capabilities the environment of the app ([Preprocessor]), for the `!#if` branches of uBlock Origin
  */
-class FilterCompiler(private val keepTexts: Boolean = false) {
+class FilterCompiler(
+    private val keepTexts: Boolean = false,
+    private val capabilities: Set<String> = Preprocessor.WEBVIEW_CAPABILITIES,
+) {
 
     private val flags = IntList()
     private val patternOffsets = IntList()
@@ -46,16 +58,44 @@ class FilterCompiler(private val keepTexts: Boolean = false) {
     private val regexLiteralRefs = IntList(64)
     private val texts = if (keepTexts) ArrayList<String>() else null
     private val cosmetics = CosmeticCompiler(::domainList)
+    /** The scriptlet rules (`##+js(…)`): the entry of each is its name and raw arguments */
+    private val scriptlets = RuleCompiler(::domainList)
+    /** The procedural cosmetic filters: the entry of each is its selector */
+    private val procedurals = RuleCompiler(::domainList)
+    /** Per filter: the offset of its redirect token in [redirectPool], -1 for none */
+    private val redirectOffsets = IntList()
+    /** Per filter: whether it is a `$redirect-rule` (redirects without blocking) */
+    private val redirectRules = IntList()
+    /** Per filter: the priority of its redirect token, 0 without one */
+    private val redirectPriorities = IntList()
+    private val redirectPool = ByteList(1024)
+    private val redirectIds = HashMap<String, Int>()
+    /** The canonical signature of each filter (see [NetworkFilter.key]), in [keyPool], NUL-terminated */
+    private val keyOffsets = IntList()
+    private val keyPool = ByteList(1024)
+    /** Whether each filter is a badfilter itself (it is not a filter, it only disables one) */
+    private val isBadfilter = IntList()
+    /** The signatures the badfilters disable; the filters of these signatures are left out of [build] */
+    private val badfilterKeys = HashSet<String>()
 
     val filterCount: Int get() = flags.size
 
+    /**
+     * The distinct selectors of the procedural cosmetic filters (not the exceptions), for the app to compile
+     * (with the compiler of uBlock Origin) before [build]; the compiled forms go into the engine with
+     * [FilterEngine.withCompiledProcedurals]. Call before [build].
+     */
+    fun proceduralSelectors(): List<String> = procedurals.rules()
+
     /** Parses and adds the filters of a list, line by line */
     fun addList(lines: Sequence<String>): ParseStats {
-        val parser = FilterParser()
+        val parser = FilterParser(capabilities = capabilities)
         return parser.parseList(lines) {
             when (it) {
                 is NetworkFilter -> add(it)
                 is CosmeticFilter -> cosmetics.add(it)
+                is ScriptletFilter -> scriptlets.add(it.name + "\n" + it.rawArgs, it.domains, it.isException)
+                is ProceduralFilter -> procedurals.add(it.selector, it.domains, it.isException)
             }
         }
     }
@@ -101,7 +141,60 @@ class FilterCompiler(private val keepTexts: Boolean = false) {
         if (!filter.isHostOnly && !filter.isRegex) {
             addTokens(pattern.lowercase(), filter.anchorStart || filter.anchorHost, filter.anchorEnd)
         }
+        redirectOffsets.add(filter.redirect?.let(::redirectId) ?: -1)
+        redirectRules.add(if (filter.redirectRule) 1 else 0)
+        redirectPriorities.add(filter.redirectPriority)
+        isBadfilter.add(if (filter.badfilter) 1 else 0)
+        if (filter.badfilter) badfilterKeys += filter.key()
+        keyOffsets.add(poolKey(filter.key()))
         texts?.add(filter.text)
+    }
+
+    /** The offset of the [token] in [redirectPool], the same for equal tokens */
+    private fun redirectId(token: String): Int = redirectIds.getOrPut(token) {
+        val offset = redirectPool.size
+        for (b in token.toByteArray(Charsets.UTF_8)) redirectPool.add(b)
+        redirectPool.add(0)
+        offset
+    }
+
+    /** The [key] in [keyPool] (so that [build] need not build strings) */
+    private fun poolKey(key: String): Int {
+        val offset = keyPool.size
+        for (b in key.toByteArray(Charsets.UTF_8)) keyPool.add(b)
+        keyPool.add(0)
+        return offset
+    }
+
+    /** The redirect token of the filter [id], "" for none */
+    private fun redirectToken(id: Int): String {
+        val offset = redirectOffsets[id]
+        if (offset < 0) return ""
+        var end = offset
+        while (redirectPool.array[end].toInt() != 0) end++
+        return String(redirectPool.array, offset, end - offset, Charsets.UTF_8)
+    }
+
+    /** The signature of the filter [id] (see [NetworkFilter.key]) */
+    private fun key(id: Int): String {
+        var end = keyOffsets[id]
+        while (keyPool.array[end].toInt() != 0) end++
+        return String(keyPool.array, keyOffsets[id], end - keyOffsets[id], Charsets.UTF_8)
+    }
+
+    /** Whether the filter [id] is disabled by a badfilter; the compiler built [badfilterKeys] first */
+    private fun isDisabled(id: Int): Boolean {
+        if (isBadfilter[id] != 0) return true
+        return badfilterKeys.isNotEmpty() && key(id) in badfilterKeys
+    }
+
+    private fun NetworkFilter.key(): String = buildString {
+        append(pattern).append('|').append(anchorHost).append('|').append(anchorStart).append('|').append(anchorEnd)
+        append('|').append(isRegex).append('|').append(isHostOnly).append('|').append(types).append('|')
+        append(thirdParty).append('|').append(important).append('|').append(matchCase).append('|')
+        append(domains).append('|').append(elemHide).append('|').append(genericHide).append('|')
+        append(redirect).append('|').append(redirectPriority).append('|').append(redirectRule).append('|')
+        append(isException)
     }
 
     /**
@@ -160,6 +253,7 @@ class FilterCompiler(private val keepTexts: Boolean = false) {
         val unkeyed = Array(Tables.COUNT) { IntList(256) }
         val regexIds = IntList(256)
         for (id in 0 until n) {
+            if (isDisabled(id)) continue
             val f = flagArray[id]
             if (f and FilterFlags.REGEX != 0) regexIds.add(id)
             var hostHash = 0
@@ -177,7 +271,7 @@ class FilterCompiler(private val keepTexts: Boolean = false) {
                     KEY_TOKEN
                 }
             }
-            for (table in tablesOf(f)) {
+            for (table in tablesOf(flagArray[id], redirectToken(id), redirectRules[id] != 0)) {
                 when (kind) {
                     KEY_HOST -> hostKeyed[table].getOrPut(hostHash) { IntList(2) }.add(id)
                     KEY_TOKEN -> tokenKeyed[table].getOrPut(token) { IntList(2) }.add(id)
@@ -195,9 +289,11 @@ class FilterCompiler(private val keepTexts: Boolean = false) {
             regexIds = regexIds.toArray(), regexLiterals = regexLiteralRefs.toArray(), tables = tables, psl = psl,
             pageBlockingFilters = (0 until n).count {
                 val f = flagArray[it]
-                f and FilterFlags.EXCEPTION == 0 && f and ResourceType.DOCUMENT != 0
+                !isDisabled(it) && f and FilterFlags.EXCEPTION == 0 && f and ResourceType.DOCUMENT != 0
             },
-            cosmetics = cosmetics.build(), fingerprint = fingerprint,
+            cosmetics = cosmetics.build(), scriptlets = scriptlets.build(), procedurals = procedurals.build(),
+            redirectOffsets = redirectOffsets.toArray(), redirectPriorities = redirectPriorities.toArray(),
+            redirectPool = redirectPool.toArray(), fingerprint = fingerprint,
             createdAt = System.currentTimeMillis(), texts = texts?.toTypedArray(),
         )
     }
@@ -217,14 +313,29 @@ class FilterCompiler(private val keepTexts: Boolean = false) {
         return best
     }
 
-    private fun tablesOf(flags: Int): List<Int> {
+    /**
+     * The tables a filter of [flags] belongs to: blocking filters in [Tables.BLOCK] (with `$important` also
+     * in [Tables.IMPORTANT]), exceptions for pages in [Tables.PAGE], exceptions for requests in [Tables.ALLOW].
+     * A filter with `$redirect` ([redirectToken]) redirects the requests it blocks; a `$redirect-rule`
+     * ([isRedirectRule]) goes into [Tables.REDIRECT_RULE] only, it does not block. The token `none` cancels
+     * the redirect of matching requests: such a filter is also in [Tables.REDIRECT_RULE]. An exception with
+     * `$redirect` allows as usual and also cancels redirects: [Tables.REDIRECT_ALLOW].
+     */
+    private fun tablesOf(flags: Int, redirectToken: String?, isRedirectRule: Boolean): List<Int> {
         if (flags and FilterFlags.EXCEPTION == 0) {
+            if (redirectToken != null && (isRedirectRule || redirectToken == NONE_TOKEN)) {
+                return if (isRedirectRule) listOf(Tables.REDIRECT_RULE)
+                else listOf(Tables.BLOCK, Tables.REDIRECT_RULE)
+            }
             return if (flags and FilterFlags.IMPORTANT != 0) listOf(Tables.BLOCK, Tables.IMPORTANT) else listOf(Tables.BLOCK)
         }
-        val tables = ArrayList<Int>(2)
+        val tables = ArrayList<Int>(3)
         val pageFlags = ResourceType.DOCUMENT or FilterFlags.ELEMHIDE or FilterFlags.GENERICHIDE
         if (flags and pageFlags != 0) tables += Tables.PAGE
-        if (flags and FilterFlags.TYPES and ResourceType.DOCUMENT.inv() != 0) tables += Tables.ALLOW
+        if (flags and FilterFlags.TYPES and ResourceType.DOCUMENT.inv() != 0) {
+            tables += Tables.ALLOW
+            if (redirectToken != null) tables += Tables.REDIRECT_ALLOW
+        }
         return tables
     }
 
@@ -233,11 +344,12 @@ class FilterCompiler(private val keepTexts: Boolean = false) {
          * Raise it whenever the compiler gives other arrays for the same lists (the parser too): apps mix it
          * into the fingerprint of their lists, so an engine file of an older compiler is built again.
          */
-        const val VERSION = 6
+        const val VERSION = 7
 
         private const val KEY_NONE = 0
         private const val KEY_HOST = 1
         private const val KEY_TOKEN = 2
+        private const val NONE_TOKEN = "none"
         private const val MAX_TOKENS_PER_FILTER = 8
         private const val MIN_TOKEN_LENGTH = 2
         private const val COMMON_TOKEN_PENALTY = 1_000_000

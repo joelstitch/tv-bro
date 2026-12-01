@@ -7,23 +7,30 @@ import java.util.regex.Pattern
 import java.util.regex.PatternSyntaxException
 
 /**
- * Reads filter lists of the Adblock Plus syntax (EasyList and the lists like it), one line at a time.
+ * Reads filter lists of the Adblock Plus and uBlock Origin syntax (EasyList and the lists like it), one line
+ * at a time.
  *
  * Supported: request filters (`||`, `|`, `^`, `*`, `/regex/`, exceptions `@@`, the options `third-party`,
  * `domain`, the types and their negation, `important`, `match-case`, `document`, `elemhide`, `generichide`,
- * and the aliases of uBlock Origin for them), element hiding (`##`, `#@#`) and the lines of hosts files.
- * Everything else is skipped and counted in [stats]: a filter with an option it does not know is skipped
- * whole, because without the option it would block more than its list meant.
+ * the aliases of uBlock Origin for them, `redirect`, `redirect-rule`, `badfilter`), element hiding (`##`,
+ * `#@#`), scriptlets (`##+js(…)`, `#@#+js(…)`), procedural cosmetic filters (`#?#` and the procedural
+ * operators in plain selectors), the `!#if` branches of uBlock Origin ([capabilities]), and the lines of
+ * hosts files. Everything else is skipped and counted in [stats]: a filter with an option it does not know
+ * is skipped whole, because without the option it would block more than its list meant.
  */
 class FilterParser(
     /** Told about each skipped filter: its line and the reason (for tests and debugging) */
     private val onSkip: ((line: String, reason: String) -> Unit)? = null,
+    /** The environment the list was guarded for (`!#if`), see [Preprocessor] */
+    private val capabilities: Set<String> = Preprocessor.WEBVIEW_CAPABILITIES,
 ) {
     val stats = ParseStats()
 
     /** Parses all [lines], giving each filter to [onFilter]; returns [stats] */
     fun parseList(lines: Sequence<String>, onFilter: (Filter) -> Unit): ParseStats {
-        for (line in lines) parse(line)?.let(onFilter)
+        Preprocessor.process(lines, capabilities,
+            onDirective = { _ -> }, // branches the app cannot run are dropped, the lines are not counted
+            onLine = { line -> parse(line)?.let(onFilter) })
         return stats
     }
 
@@ -38,12 +45,12 @@ class FilterParser(
         }
         return try {
             val filter = parseFilter(text)
-            if (filter == null) {
-                stats.comments++
-            } else if (filter is NetworkFilter) {
-                stats.network++
-            } else {
-                stats.cosmetic++
+            when (filter) {
+                null -> stats.comments++
+                is NetworkFilter -> stats.network++
+                is ScriptletFilter -> stats.scriptlets++
+                is ProceduralFilter -> stats.procedural++
+                else -> stats.cosmetic++
             }
             filter
         } catch (e: SkipException) {
@@ -65,13 +72,14 @@ class FilterParser(
 
     // --- Element hiding ---
 
-    private class Marker(val start: Int, val end: Int, val exception: Boolean, val skipReason: String?)
+    private class Marker(val start: Int, val end: Int, val exception: Boolean, val procedural: Boolean,
+                         val skipReason: String?)
 
     private fun findCosmeticMarker(text: String): Marker? {
         var i = text.indexOf('#')
         while (i >= 0) {
-            for ((token, exception, reason) in COSMETIC_MARKERS) {
-                if (text.startsWith(token, i)) return Marker(i, i + token.length, exception, reason)
+            for ((token, exception, procedural, reason) in COSMETIC_MARKERS) {
+                if (text.startsWith(token, i)) return Marker(i, i + token.length, exception, procedural, reason)
             }
             i = text.indexOf('#', i + 1)
         }
@@ -81,25 +89,50 @@ class FilterParser(
     private fun parseCosmetic(text: String, marker: Marker): Filter {
         marker.skipReason?.let { throw SkipException(it) }
         val selector = text.substring(marker.end).trim()
+        val domains = parseDomains(text.substring(0, marker.start), ',')
         when {
             selector.isEmpty() -> throw SkipException(SkipReason.INVALID_SELECTOR)
-            selector.startsWith("+js(") -> throw SkipException(SkipReason.SCRIPTLET)
+            selector.startsWith("+js(") -> return parseScriptlet(selector, domains, marker.exception, text)
             selector.startsWith("^") -> throw SkipException(SkipReason.HTML)
         }
         val lower = selector.lowercase(Locale.ROOT)
-        //"selector {style}" of Adblock Plus, ":style(…)" of uBlock Origin
-        if (CSS_INJECTIONS.any { lower.contains(it) } || (selector.endsWith('}') && selector.contains('{'))) {
+        //"selector {style}" of Adblock Plus (the `#$#` form; the `:style(` of uBlock Origin is procedural)
+        if (selector.endsWith('}') && selector.contains('{')) {
             throw SkipException(SkipReason.CSS_INJECTION)
         }
-        if (PROCEDURAL_SELECTORS.any { lower.contains(it) }) throw SkipException(SkipReason.PROCEDURAL)
         //a selector goes into a stylesheet: nothing may close its rule, start a comment or an at-rule, or
-        //escape what follows it
+        //escape what follows it (a procedural one is parsed by a script, but the same keeps the page safe)
         if (selector.contains('{') || selector.contains('}') || selector.contains("/*") || selector.startsWith('@') ||
             selector.endsWith('\\')) {
             throw SkipException(SkipReason.INVALID_SELECTOR)
         }
-        val domains = parseDomains(text.substring(0, marker.start), ',')
-        return CosmeticFilter(selector, marker.exception, domains, text)
+        //the procedural operators of uBlock Origin, in any form: the marker `#?#` or an operator in a `##`
+        if (marker.procedural || PROCEDURAL_SELECTORS.any { lower.contains(it) }) {
+            return ProceduralFilter(selector, marker.exception, domains, text)
+        }
+        var plain = selector
+        var badfilter = false
+        if (plain.endsWith(BADFILTER_SUFFIX)) {
+            badfilter = true
+            plain = plain.substring(0, plain.length - BADFILTER_SUFFIX.length).trimEnd()
+            if (plain.isEmpty()) throw SkipException(SkipReason.INVALID_SELECTOR)
+        }
+        return CosmeticFilter(plain, marker.exception, domains, text, badfilter)
+    }
+
+    private fun parseScriptlet(selector: String, domains: DomainList?, exception: Boolean, text: String): ScriptletFilter {
+        //selector = "+js(name, args…)" (name, or the tokenless exception "#@#+js()" disabling every scriptlet)
+        if (!selector.endsWith(')')) throw SkipException(SkipReason.INVALID_SELECTOR)
+        val inner = selector.substring(4, selector.length - 1).trim()
+        val comma = inner.indexOf(',')
+        val name = (if (comma < 0) inner else inner.substring(0, comma)).trim()
+        val rawArgs = if (comma < 0) "" else inner.substring(comma + 1).trim()
+        if (name.isEmpty()) {
+            if (exception) return ScriptletFilter("", "", true, domains, text)
+            throw SkipException(SkipReason.INVALID_SELECTOR)
+        }
+        if (!name.all { isScriptletNameChar(it) }) throw SkipException(SkipReason.INVALID_SELECTOR)
+        return ScriptletFilter(name, rawArgs, exception, domains, text)
     }
 
     // --- Requests ---
@@ -189,7 +222,9 @@ class FilterParser(
             pattern = pattern, isException = isException, anchorHost = anchorHost, anchorStart = anchorStart,
             anchorEnd = anchorEnd, isRegex = isRegex, isHostOnly = isHostOnly, types = types,
             thirdParty = options.thirdParty, important = options.important, matchCase = options.matchCase,
-            domains = options.domains, elemHide = options.elemHide, genericHide = options.genericHide, text = line,
+            domains = options.domains, elemHide = options.elemHide, genericHide = options.genericHide,
+            redirect = options.redirect, redirectRule = options.redirectRule,
+            redirectPriority = options.redirectPriority, badfilter = options.badfilter, text = line,
         )
     }
 
@@ -202,6 +237,9 @@ class FilterParser(
         var domains: DomainList? = null
         var elemHide = false
         var genericHide = false
+        var redirect: String? = null
+        var redirectRule = false
+        var badfilter = false
 
         fun parse(text: String) {
             for (option in text.split(',')) {
@@ -235,9 +273,40 @@ class FilterParser(
                 name == "match-case" && !negated && value == null -> matchCase = true
                 (name == "elemhide" || name == "ehide") && isException && !negated && value == null -> elemHide = true
                 (name == "generichide" || name == "ghide") && isException && !negated && value == null -> genericHide = true
+                name == "redirect" && !negated -> {
+                    redirect = parseRedirect(value, name, isException)
+                }
+                name == "redirect-rule" && !negated -> {
+                    redirect = parseRedirect(value, name, isException)
+                    redirectRule = true
+                }
+                name == "badfilter" && !negated && value == null -> badfilter = true
                 else -> throw unsupported()
             }
         }
+
+        /** The resource token of `$redirect=` / `$redirect-rule=`; "" cancels redirects (see [NetworkFilter]) */
+        private fun parseRedirect(value: String?, name: String, exception: Boolean): String {
+            if (value == null) {
+                //an exception without a token cancels every redirect; on a blocking filter it is meaningless
+                if (!exception) throw SkipException("option:$name")
+                return ""
+            }
+            var token = value
+            if (token.startsWith('%')) token = token.substring(1) //the data-uri form: the app serves assets anyway
+            val priority = PRIORITY.find(token)
+            if (priority != null) {
+                //the priority uBlock Origin gives competing redirects; the engine keeps it in its place
+                redirectPriority = priority.groupValues[1].toInt()
+                token = token.substring(0, priority.range.first)
+            }
+            if (token.isEmpty()) throw SkipException("option:$name")
+            return token
+        }
+
+        /** The priority of the `$redirect=` option (`token:42`), 0 without one */
+        var redirectPriority = 0
+            private set
 
         /**
          * Whether the options alone limit the filter enough to keep it without a pattern: its domains, or a few
@@ -358,18 +427,18 @@ class FilterParser(
     private class SkipException(val reason: String) : Exception(reason, null, false, false)
 
     private companion object {
-        /** Element hiding markers, longest first: the token, whether it is an exception, why it is skipped */
+        /** Element hiding markers, longest first: the token, whether it is an exception, procedural, and why it is skipped */
         val COSMETIC_MARKERS = listOf(
-            Triple("#@\$?#", true, SkipReason.CSS_INJECTION),
-            Triple("#\$?#", false, SkipReason.CSS_INJECTION),
-            Triple("#@\$#", true, SkipReason.CSS_INJECTION),
-            Triple("#@?#", true, SkipReason.PROCEDURAL),
-            Triple("#@%#", true, SkipReason.SCRIPTLET),
-            Triple("#@#", true, null),
-            Triple("#?#", false, SkipReason.PROCEDURAL),
-            Triple("#\$#", false, SkipReason.SCRIPTLET),
-            Triple("#%#", false, SkipReason.SCRIPTLET),
-            Triple("##", false, null),
+            CosmeticMarker("#@\$?#", true, true, SkipReason.CSS_INJECTION),
+            CosmeticMarker("#\$?#", false, true, SkipReason.CSS_INJECTION),
+            CosmeticMarker("#@\$#", true, false, SkipReason.CSS_INJECTION),
+            CosmeticMarker("#@?#", true, true, null),
+            CosmeticMarker("#@%#", true, false, SkipReason.SCRIPTLET),
+            CosmeticMarker("#@#", true, false, null),
+            CosmeticMarker("#?#", false, true, null),
+            CosmeticMarker("#\$#", false, false, SkipReason.SCRIPTLET),
+            CosmeticMarker("#%#", false, false, SkipReason.SCRIPTLET),
+            CosmeticMarker("##", false, false, null),
         )
 
         /** Pseudo-classes only ad blockers understand (`:has()` too: old WebViews do not know it) */
@@ -377,14 +446,22 @@ class FilterParser(
             ":has(", ":has-text(", ":-abp-", ":xpath(", ":matches-css", ":matches-attr(", ":matches-path(",
             ":matches-prop", ":matches-media(", ":min-text-length(", ":upward(", ":watch-attr(", ":remove(",
             ":remove-attr(", ":remove-class(", ":others(", ":if(", ":if-not(", ":nth-ancestor(", ":contains(",
-            ":-ext-", ":shadow(",
+            ":-ext-", ":shadow(", ":style(",
         )
-        val CSS_INJECTIONS = listOf(":style(")
 
         val HOSTS_ADDRESSES = setOf("0.0.0.0", "127.0.0.1", "::", "::1", "::0")
         val LOCAL_HOSTS = setOf("localhost", "localhost.localdomain", "local", "broadcasthost", "0.0.0.0", "ip6-localhost",
             "ip6-loopback")
         const val HOST_END_CHARS = "/^*|?:$"
         val EXPIRES = Regex("""(\d+)\s*(d|day|days|h|hour|hours)\b""")
+        /** `:42` of `$redirect=token:42`: the priority among the redirects that match a request */
+        val PRIORITY = Regex(""":(-?\d+)$""")
+        const val BADFILTER_SUFFIX = "\$badfilter"
     }
+
+    private fun isScriptletNameChar(c: Char) = c in 'a'..'z' || c in '0'..'9' || c == '-' || c == '_' || c == '.'
 }
+
+/** An element hiding marker: the token, whether it is an exception, procedural, and why it is skipped */
+private data class CosmeticMarker(val token: String, val exception: Boolean, val procedural: Boolean,
+                                  val skipReason: String?)

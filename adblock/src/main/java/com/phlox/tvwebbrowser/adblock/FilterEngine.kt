@@ -1,11 +1,14 @@
 package com.phlox.tvwebbrowser.adblock
 
+import com.phlox.tvwebbrowser.adblock.engine.ByteList
 import com.phlox.tvwebbrowser.adblock.engine.CosmeticIndex
 import com.phlox.tvwebbrowser.adblock.engine.EngineFile
 import com.phlox.tvwebbrowser.adblock.engine.FilterFlags
 import com.phlox.tvwebbrowser.adblock.engine.Hashing
 import com.phlox.tvwebbrowser.adblock.engine.IndexTable
+import com.phlox.tvwebbrowser.adblock.engine.IntList
 import com.phlox.tvwebbrowser.adblock.engine.PatternMatcher
+import com.phlox.tvwebbrowser.adblock.engine.RuleIndex
 import com.phlox.tvwebbrowser.adblock.engine.Tables
 import com.phlox.tvwebbrowser.adblock.psl.PublicSuffixList
 import java.io.File
@@ -52,6 +55,15 @@ class FilterEngine internal constructor(
     /** Blocking filters for pages themselves (`$document`) */
     private val pageBlockingFilters: Int,
     private val cosmetics: CosmeticIndex,
+    /** The scriptlet rules (`##+js(…)`), see [hidingScriptlets] */
+    private val scriptlets: RuleIndex,
+    /** The procedural cosmetic filters, see [hidingProcedural] */
+    private val procedurals: RuleIndex,
+    /** Per filter: the offset of its redirect token in [redirectPool], -1 for none */
+    private val redirectOffsets: IntArray,
+    /** Per filter: the priority of its redirect token, 0 without one */
+    private val redirectPriorities: IntArray,
+    private val redirectPool: ByteArray,
     /** Of the lists it was compiled from, given by the app (see [FilterCompiler.build]) */
     val fingerprint: Long,
     val createdAt: Long,
@@ -72,13 +84,20 @@ class FilterEngine internal constructor(
     val memoryBytes: Long
         get() {
             var bytes = (flags.size + patternOffsets.size + patternLengths.size + domainRefs.size + domainLists.size +
-                    regexIds.size + regexLiterals.size) * 4L + pool.size + domainHashes.size * 8L
+                    regexIds.size + regexLiterals.size + redirectOffsets.size + redirectPriorities.size) * 4L +
+                    pool.size + domainHashes.size * 8L + redirectPool.size
             for (t in tables) for (array in t.arrays()) bytes += array.size * 4L
-            return bytes + cosmetics.memoryBytes
+            return bytes + cosmetics.memoryBytes + scriptlets.memoryBytes + procedurals.memoryBytes
         }
 
     /** The selectors of the element hiding filters */
     val hidingSelectorCount: Int get() = cosmetics.selectorCount
+
+    /** The number of scriptlet rules (`##+js(…)`), exceptions included */
+    val scriptletCount: Int get() = scriptlets.ruleCount
+
+    /** The number of procedural cosmetic filters, exceptions included */
+    val proceduralCount: Int get() = procedurals.ruleCount
 
     /** The CSS of the generic element hiding selectors hidden on every page (no exclusions), made once */
     @Volatile
@@ -182,6 +201,239 @@ class FilterEngine internal constructor(
             }
         }
         return excepted
+    }
+
+    /**
+     * The scriptlets of a page, with their exceptions: `domain#@#+js(name, args)` disables the scriptlet of
+     * the same name and args on the domain, a tokenless `#@#+js()` every scriptlet there. A page excepted
+     * with `$document` gets none; `$elemhide` and `$generichide` do not turn scriptlets off (as uBlock Origin).
+     */
+    fun hidingScriptlets(pageUrl: String, pageHost: String): List<Scriptlet> = try {
+        scriptletRules(pageUrl, pageHost)
+    } catch (e: RuntimeException) {
+        errorCount.incrementAndGet()
+        emptyList()
+    }
+
+    private fun scriptletRules(pageUrl: String, pageHost: String): List<Scriptlet> {
+        val s = scratch.get()!!.page
+        val exceptions = pageExceptions(s, pageUrl, pageHost)
+        if (exceptions and ResourceType.DOCUMENT != 0) return emptyList()
+        val index = scriptlets
+        val suffixes = s.pageSuffixCount()
+        val excepted = exceptedRules(s, suffixes, index) ?: return rules(index, ids(index, s, suffixes, null))
+        //a tokenless exception (`#@#+js()`) disables every scriptlet on the page
+        for (id in excepted) if (index.rule(id).startsWith('\n')) return emptyList()
+        return rules(index, ids(index, s, suffixes, excepted))
+    }
+
+    /** The ids of the rules of the page: its specific ones and the generic ones, without the excepted */
+    private fun ids(index: RuleIndex, s: Scratch, suffixes: Int, excepted: Set<Int>?): Set<Int> {
+        val ids = LinkedHashSet<Int>()
+        for (i in 0 until suffixes) {
+            val key = s.pageSuffixHashes[i]
+            var k = index.firstIndex(index.specificKeys, key)
+            while (k < index.specificKeys.size && index.specificKeys[k] == key) {
+                val id = index.specificRules[k]
+                val exclusions = index.specificExclusions[k]
+                if ((exclusions < 0 || domainsMatch(s, exclusions)) && (excepted == null || id !in excepted)) {
+                    ids += id
+                }
+                k++
+            }
+        }
+        for (k in index.highRules.indices) {
+            val id = index.highRules[k]
+            val exclusions = index.highExclusions[k]
+            if ((exclusions < 0 || domainsMatch(s, exclusions)) && (excepted == null || id !in excepted)) ids += id
+        }
+        return ids
+    }
+
+    /** The rules the exceptions of the page turn off (`domain#@#+js(…)`, `domain#@?#…`); null if none */
+    private fun exceptedRules(s: Scratch, suffixes: Int, index: RuleIndex): Set<Int>? {
+        if (index.exceptionKeys.isEmpty()) return null
+        var excepted: HashSet<Int>? = null
+        for (i in 0 until suffixes) {
+            val key = s.pageSuffixHashes[i]
+            var k = index.firstIndex(index.exceptionKeys, key)
+            while (k < index.exceptionKeys.size && index.exceptionKeys[k] == key) {
+                if (excepted == null) excepted = HashSet()
+                excepted += index.exceptionRules[k]
+                k++
+            }
+        }
+        return excepted
+    }
+
+    private fun rules(index: RuleIndex, ids: Set<Int>): List<Scriptlet> {
+        if (ids.isEmpty()) return emptyList()
+        val result = ArrayList<Scriptlet>(ids.size)
+        for (id in ids) {
+            val rule = index.rule(id)
+            val newline = rule.indexOf('\n')
+            if (newline > 0) result += Scriptlet(rule.substring(0, newline), rule.substring(newline + 1))
+        }
+        return result
+    }
+
+    /**
+     * The procedural cosmetic filters of a page, compiled (see [withCompiledProcedurals]): each is the JSON
+     * object of uBlock Origin the script of the page applies (`{selector, tasks, action, raw, cssable}`), or
+     * the plain selector for one that is CSS-representable. The exceptions work as for [hidingStyles], and a
+     * page excepted with `$document` or `$elemhide` gets none, one with `$generichide` only its own.
+     */
+    fun hidingProcedural(pageUrl: String, pageHost: String): List<String> = try {
+        proceduralRules(pageUrl, pageHost)
+    } catch (e: RuntimeException) {
+        errorCount.incrementAndGet()
+        emptyList()
+    }
+
+    private fun proceduralRules(pageUrl: String, pageHost: String): List<String> {
+        val s = scratch.get()!!.page
+        val exceptions = pageExceptions(s, pageUrl, pageHost)
+        if (exceptions and (ResourceType.DOCUMENT or ELEMHIDE) != 0) return emptyList()
+        val generic = exceptions and GENERICHIDE == 0
+        val index = procedurals
+        val suffixes = s.pageSuffixCount()
+        val excepted = exceptedRules(s, suffixes, index)
+        val specificIds = LinkedHashSet<Int>()
+        for (i in 0 until suffixes) {
+            val key = s.pageSuffixHashes[i]
+            var k = index.firstIndex(index.specificKeys, key)
+            while (k < index.specificKeys.size && index.specificKeys[k] == key) {
+                val id = index.specificRules[k]
+                val exclusions = index.specificExclusions[k]
+                if ((exclusions < 0 || domainsMatch(s, exclusions)) && (excepted == null || id !in excepted)) {
+                    specificIds += id
+                }
+                k++
+            }
+        }
+        if (!generic) return compiled(index, specificIds)
+        val ids = LinkedHashSet<Int>(specificIds)
+        for (k in index.highRules.indices) {
+            val id = index.highRules[k]
+            val exclusions = index.highExclusions[k]
+            if ((exclusions < 0 || domainsMatch(s, exclusions)) && (excepted == null || id !in excepted)) ids += id
+        }
+        return compiled(index, ids)
+    }
+
+    /** The compiled rules of the [ids] (those compiled after [withCompiledProcedurals]) */
+    private fun compiled(index: RuleIndex, ids: Set<Int>): List<String> {
+        if (ids.isEmpty()) return emptyList()
+        val result = ArrayList<String>(ids.size)
+        for (id in ids) {
+            val rule = index.rule(id)
+            val nul = rule.indexOf('\u0000')
+            if (nul >= 0 && nul < rule.length - 1) result += rule.substring(nul + 1)
+        }
+        return result
+    }
+
+    /**
+     * This engine with the procedural filters of the [compiled] selectors compiled (their JSON, as
+     * [hidingProcedural] gives it): the app compiles them with the compiler of uBlock Origin in a WebView
+     * after [FilterCompiler.build], before the engine is written or used. Filters without a compiled form
+     * are left out.
+     */
+    fun withCompiledProcedurals(compiled: Map<String, String>): FilterEngine {
+        if (compiled.isEmpty()) return this
+        val index = procedurals
+        val rulePool = ByteList(index.rulePool.size + 4096)
+        val ruleOffsets = IntList(index.ruleCount + 1)
+        var changed = false
+        for (id in 0 until index.ruleCount) {
+            val raw = index.rule(id)
+            ruleOffsets.add(rulePool.size)
+            for (b in raw.toByteArray(Charsets.UTF_8)) rulePool.add(b)
+            rulePool.add(0)
+            compiled[raw]?.let { json ->
+                changed = true
+                for (b in json.toByteArray(Charsets.UTF_8)) rulePool.add(b)
+            }
+        }
+        ruleOffsets.add(rulePool.size)
+        if (!changed) return this
+        return FilterEngine(flags, patternOffsets, patternLengths, domainRefs, pool, domainLists, domainHashes,
+            regexIds, regexLiterals, tables, psl, pageBlockingFilters, cosmetics, scriptlets,
+            RuleIndex(rulePool.toArray(), ruleOffsets.toArray(), index.specificKeys, index.specificRules,
+                index.specificExclusions, index.exceptionKeys, index.exceptionRules, index.highRules,
+                index.highExclusions),
+            redirectOffsets, redirectPriorities, redirectPool, fingerprint, createdAt, texts)
+    }
+
+    /**
+     * The redirect resource of a blocked request, or null: the token of the blocking filter with `$redirect`,
+     * else of the `$redirect-rule` of the highest priority that matches. An exception with `$redirect`
+     * cancels it (a tokenless one every redirect, one with a token only its own), and so does the token
+     * `none`. A request nothing blocks has no redirect.
+     */
+    fun redirect(url: String, host: String, pageUrl: String?, pageHost: String?, types: Int): String? = try {
+        redirectResource(url, host, pageUrl, pageHost, types)
+    } catch (e: RuntimeException) {
+        errorCount.incrementAndGet()
+        null
+    }
+
+    private fun redirectResource(url: String, host: String, pageUrl: String?, pageHost: String?, types: Int): String? {
+        val s = scratch.get()!!
+        s.prepare(url, host, pageHost)
+        //the exceptions with $redirect that cancel, collected before the redirects (uBlock Origin cancels
+        //them however they are ordered)
+        var cancelled: HashSet<String>? = null
+        val allowTable = tables[Tables.REDIRECT_ALLOW]
+        if (allowTable.filterCount > 0) {
+            forEachCandidate(s, allowTable) { id, position ->
+                val f = flags[id]
+                if (f and types and FilterFlags.TYPES != 0 && checkOptions(s, id, f) && matchesPattern(s, id, f, position)) {
+                    val token = redirectToken(id)
+                    if (token.isEmpty()) return null
+                    if (cancelled == null) cancelled = HashSet()
+                    cancelled += token
+                }
+                false
+            }
+        }
+        //the request is redirected only when it is blocked (as [match], an important filter too)
+        val block = matchFilter(url, host, pageUrl, pageHost, types)
+        if (block < 0 || flags[block] and FilterFlags.EXCEPTION != 0) return null
+        var winner: String? = null
+        var winnerPriority = Int.MIN_VALUE
+        val token = redirectToken(block)
+        if (token.isNotEmpty()) {
+            winner = token
+            winnerPriority = redirectPriorities[block]
+        }
+        val ruleTable = tables[Tables.REDIRECT_RULE]
+        if (ruleTable.filterCount > 0) {
+            forEachCandidate(s, ruleTable) { id, position ->
+                val f = flags[id]
+                if (f and types and FilterFlags.TYPES != 0 && checkOptions(s, id, f) && matchesPattern(s, id, f, position)) {
+                    val ruleToken = redirectToken(id)
+                    //`none` cancels the redirect of the request however the other tokens are ordered
+                    if (ruleToken == NONE_TOKEN) return null
+                    if (ruleToken.isNotEmpty() && redirectPriorities[id] > winnerPriority) {
+                        winner = ruleToken
+                        winnerPriority = redirectPriorities[id]
+                    }
+                }
+                false
+            }
+        }
+        if (winner == null) return null
+        if (cancelled != null && winner in cancelled) return null
+        return winner
+    }
+
+    private fun redirectToken(id: Int): String {
+        val offset = redirectOffsets[id]
+        if (offset < 0) return ""
+        var end = offset
+        while (redirectPool[end].toInt() != 0) end++
+        return String(redirectPool, offset, end - offset, Charsets.UTF_8)
     }
 
     /**
@@ -506,7 +758,12 @@ class FilterEngine internal constructor(
         sections[EngineFile.REGEX_IDS] = regexIds
         sections[EngineFile.REGEX_LITERALS] = regexLiterals
         sections[EngineFile.INFO] = intArrayOf(pageBlockingFilters)
+        sections[EngineFile.REDIRECT_OFFSETS] = redirectOffsets
+        sections[EngineFile.REDIRECT_PRIORITIES] = redirectPriorities
+        sections[EngineFile.REDIRECT_POOL] = redirectPool
         cosmetics.arrays().forEachIndexed { i, array -> sections[EngineFile.cosmeticSection(i)] = array }
+        scriptlets.arrays().forEachIndexed { i, array -> sections[EngineFile.scriptletSection(i)] = array }
+        procedurals.arrays().forEachIndexed { i, array -> sections[EngineFile.proceduralSection(i)] = array }
         for (t in tables.indices) {
             tables[t].arrays().forEachIndexed { i, array -> sections[EngineFile.tableSection(t, i)] = array }
         }
@@ -519,6 +776,8 @@ class FilterEngine internal constructor(
         /** Bits of [pageExceptions] (besides [ResourceType.DOCUMENT]) */
         const val ELEMHIDE = 1 shl 13
         const val GENERICHIDE = 1 shl 14
+        /** The redirect token that cancels redirects (`$redirect=none`) */
+        private const val NONE_TOKEN = "none"
         private const val MAX_REGEX_URL_LENGTH = 4096
         private const val SELECTORS_PER_RULE = 50
         private const val HIDE_DECLARATION = "{display:none!important}\n"
@@ -549,6 +808,11 @@ class FilterEngine internal constructor(
                     regexLiterals = s.getValue(EngineFile.REGEX_LITERALS) as IntArray,
                     tables = tables, psl = psl, pageBlockingFilters = (s.getValue(EngineFile.INFO) as IntArray)[0],
                     cosmetics = CosmeticIndex.of((0 until CosmeticIndex.ARRAYS).map { s.getValue(EngineFile.cosmeticSection(it)) }),
+                    scriptlets = RuleIndex.of((0 until RuleIndex.ARRAYS).map { s.getValue(EngineFile.scriptletSection(it)) }),
+                    procedurals = RuleIndex.of((0 until RuleIndex.ARRAYS).map { s.getValue(EngineFile.proceduralSection(it)) }),
+                    redirectOffsets = s.getValue(EngineFile.REDIRECT_OFFSETS) as IntArray,
+                    redirectPriorities = s.getValue(EngineFile.REDIRECT_PRIORITIES) as IntArray,
+                    redirectPool = s.getValue(EngineFile.REDIRECT_POOL) as ByteArray,
                     fingerprint = content.fingerprint, createdAt = content.createdAt,
                     texts = null,
                 )
@@ -576,6 +840,13 @@ class FilterEngine internal constructor(
         check(patternOffsets.size == n && patternLengths.size == n && domainRefs.size == n, "filter arrays")
         check(domainLists.size % 4 == 0, "domain lists")
         check(regexLiterals.size == regexIds.size * 2 && regexIds.size <= n, "regex")
+        check(redirectOffsets.size == n && redirectPriorities.size == n, "redirect")
+        for (offset in redirectOffsets) if (offset >= 0) check(offset < redirectPool.size, "redirect pool")
+        check(scriptlets.ruleOffsets.size == scriptlets.ruleCount + 1 &&
+                scriptlets.ruleOffsets[0] == 0 && scriptlets.ruleOffsets.last() <= scriptlets.rulePool.size, "scriptlets")
+        check(procedurals.ruleOffsets.size == procedurals.ruleCount + 1 &&
+                procedurals.ruleOffsets[0] == 0 && procedurals.ruleOffsets.last() <= procedurals.rulePool.size,
+            "procedurals")
         for (t in tables) {
             check(t.bucketStarts.isNotEmpty() && t.bucketStarts.last() == t.bucketFilters.size, "buckets")
             check(t.hostKeys.size == t.hostSlots.size && t.tokenKeys.size == t.tokenSlots.size, "slots")
@@ -769,3 +1040,6 @@ class HidingStyles(val css: String, val generic: Boolean) {
 
 /** An engine file of another format version, damaged or truncated */
 class AdblockFormatException(message: String) : Exception(message)
+
+/** A scriptlet to inject into a page (of [FilterEngine.hidingScriptlets]): its [name] and its raw [args] */
+data class Scriptlet(val name: String, val args: String)

@@ -107,5 +107,7 @@ object ResourceType {
         "document" to DOCUMENT,
         "doc" to DOCUMENT,
         "popup" to POPUP,
+        /** uBlock Origin: every request type, the page itself and popups too */
+        "all" to ALL,
     )
 }

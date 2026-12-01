@@ -208,11 +208,9 @@ class FilterParserTest {
 
     @Test
     fun unknownOptionsSkipTheWholeFilter() {
-        assertEquals("option:redirect", skipReason("||ads.example.com/ga.js\$script,redirect=google-analytics.com/ga.js"))
         assertEquals("option:csp", skipReason("||example.com^\$csp=script-src 'self'"))
         assertEquals("option:removeparam", skipReason("\$removeparam=utm_source"))
         assertEquals("option:popunder", skipReason("||ads.example.com^\$popunder"))
-        assertEquals("option:badfilter", skipReason("||ads.example.com^\$badfilter"))
     }
 
     @Test
@@ -326,13 +324,15 @@ class FilterParserTest {
 
     @Test
     fun unsupportedElementHidingIsSkipped() {
-        assertEquals(SkipReason.SCRIPTLET, skipReason("example.com##+js(set-constant, adsEnabled, false)"))
+        //scriptlets and procedural filters parse now (the features of uBlock Origin); the snippets of
+        //Adblock Plus and its CSS injection do not
+        assertTrue(parser.parse("example.com##+js(set-constant, adsEnabled, false)") is ScriptletFilter)
         assertEquals(SkipReason.SCRIPTLET, skipReason("example.com#\$#abort-on-property-read adsbygoogle"))
         assertEquals(SkipReason.SCRIPTLET, skipReason("example.com#%#window.ads = false;"))
-        assertEquals(SkipReason.PROCEDURAL, skipReason("example.com#?#div:-abp-has(> .ad)"))
-        assertEquals(SkipReason.PROCEDURAL, skipReason("example.com##div:has(> a[href*=\"ads\"])"))
-        assertEquals(SkipReason.PROCEDURAL, skipReason("example.com##.post:has-text(Sponsored)"))
-        assertEquals(SkipReason.CSS_INJECTION, skipReason("example.com##body:style(overflow: auto !important)"))
+        assertTrue(parser.parse("example.com#?#div:-abp-has(> .ad)") is ProceduralFilter)
+        assertTrue(parser.parse("example.com##div:has(> a[href*=\"ads\"])") is ProceduralFilter)
+        assertTrue(parser.parse("example.com##.post:has-text(Sponsored)") is ProceduralFilter)
+        assertTrue(parser.parse("example.com##body:style(overflow: auto !important)") is ProceduralFilter)
         assertEquals(SkipReason.CSS_INJECTION, skipReason("example.com#\$?#body { overflow: auto }"))
         assertEquals(SkipReason.CSS_INJECTION, skipReason("example.com##.banner-spacer {max-height: 50px !important;}"))
         assertEquals(SkipReason.HTML, skipReason("example.com##^script:has-text(ads)"))
@@ -372,8 +372,9 @@ class FilterParserTest {
         assertEquals(1, stats.comments)
         assertEquals(2, stats.network)
         assertEquals(1, stats.cosmetic)
-        assertEquals(2, stats.skippedTotal)
-        assertEquals(mapOf("option:csp" to 1, SkipReason.SCRIPTLET to 1), stats.skipped)
-        assertEquals(3, filters.size)
+        assertEquals(1, stats.scriptlets)
+        assertEquals(1, stats.skippedTotal)
+        assertEquals(mapOf("option:csp" to 1), stats.skipped)
+        assertEquals(4, filters.size)
     }
 }

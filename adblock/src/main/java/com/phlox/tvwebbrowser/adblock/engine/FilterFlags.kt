@@ -41,7 +41,11 @@ internal object Tables {
     const val BLOCK = 2
     /** Exceptions for requests */
     const val ALLOW = 3
-    const val COUNT = 4
+    /** `$redirect-rule`: redirects a blocked request without blocking anything itself */
+    const val REDIRECT_RULE = 4
+    /** Exceptions with `$redirect`: cancel the redirect of the requests they match (not their blocking) */
+    const val REDIRECT_ALLOW = 5
+    const val COUNT = 6
 }
 
 /** Growable arrays of primitives for the compiler */
@@ -74,7 +78,9 @@ internal class LongList(capacity: Int = 1024) {
 }
 
 internal class ByteList(capacity: Int = 64 * 1024) {
-    private var array = ByteArray(capacity)
+    /** The backing array (larger than [size]); for the compiler, which reads keys back */
+    var array = ByteArray(capacity)
+        internal set
     var size = 0
         private set
 

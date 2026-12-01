@@ -50,6 +50,18 @@ class NetworkFilter(
     val elemHide: Boolean,
     /** `@@…$generichide`: no generic element hiding on the pages the filter matches */
     val genericHide: Boolean,
+    /**
+     * `$redirect=token` (uBlock Origin): the request is blocked and answered with the resource `token`;
+     * `$redirect-rule=token` ([redirectRule]): the request is only redirected, not blocked. On an exception
+     * filter it cancels the redirect of the matching requests: [redirect] is the token only it cancels, or
+     * "" for every redirect. null: no `$redirect` option.
+     */
+    val redirect: String? = null,
+    val redirectRule: Boolean = false,
+    /** The priority of competing `$redirect` tokens (`token:42`), 0 without one */
+    val redirectPriority: Int = 0,
+    /** `$badfilter`: disables the filter of the same line without this option */
+    val badfilter: Boolean = false,
     /** The line of the list, for debugging */
     val text: String,
 ) : Filter {
@@ -65,8 +77,39 @@ class CosmeticFilter(
     val isException: Boolean,
     val domains: DomainList?,
     val text: String,
+    /** `$badfilter`: disables the filter of the same selector and domains without this option */
+    val badfilter: Boolean = false,
 ) : Filter {
     val isGeneric: Boolean get() = domains == null || domains.include.isEmpty()
 
+    override fun toString() = text
+}
+
+/**
+ * A scriptlet of uBlock Origin (`domain##+js(name, args)`, `domain#@#+js(…)`): a script injected into the
+ * page. The exception disables the scriptlet of the same [name] and [rawArgs] on its domains; a [name] of ""
+ * (the exception `#@#+js()`) disables every scriptlet there.
+ */
+class ScriptletFilter(
+    val name: String,
+    /** The argument text between `+js(` and the last `)`, as the scriptlets library parses it; "" for none */
+    val rawArgs: String,
+    val isException: Boolean,
+    val domains: DomainList?,
+    val text: String,
+) : Filter {
+    override fun toString() = text
+}
+
+/**
+ * A procedural cosmetic filter of uBlock Origin (`domain#?#selector`, or `domain##selector` with the
+ * operators `:has-text(`, `:upward(`, `:style(`…): compiled and applied by a script of the page.
+ */
+class ProceduralFilter(
+    val selector: String,
+    val isException: Boolean,
+    val domains: DomainList?,
+    val text: String,
+) : Filter {
     override fun toString() = text
 }
