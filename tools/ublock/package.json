@@ -1,0 +1,8 @@
+{
+  "name": "ublock-assets",
+  "private": true,
+  "description": "Generates the uBlock Origin assets of tv-bro (scriptlets, procedural filters, redirect resources) from the pinned revision of gorhill/uBlock",
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}

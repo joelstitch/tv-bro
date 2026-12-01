@@ -4,6 +4,7 @@ import android.content.Context
 import com.phlox.tvwebbrowser.adblock.psl.PublicSuffixList
 import com.phlox.tvwebbrowser.browser.TabFilesStore
 import com.phlox.tvwebbrowser.browser.adblock.AdBlockService
+import com.phlox.tvwebbrowser.browser.adblock.ProceduralCompiler
 import com.phlox.tvwebbrowser.browser.sitefilter.SiteFilterService
 import com.phlox.tvwebbrowser.data.DataRepositories
 import com.phlox.tvwebbrowser.service.downloads.DownloadServiceClient
@@ -51,7 +52,8 @@ class AppContainer(context: Context) {
 
     /** The ad blocker of the browser (started by TVBro) */
     val adBlock by lazy {
-        AdBlockService(File(appContext.filesDir, "adblock"), appScope, AppContext.provideConfig(), { publicSuffixList })
+        AdBlockService(File(appContext.filesDir, "adblock"), appScope, AppContext.provideConfig(), { publicSuffixList },
+            proceduralCompiler = ProceduralCompiler(appContext))
     }
 
     /** The lists of sites of the site filter of the kids profile (started by TVBro) */

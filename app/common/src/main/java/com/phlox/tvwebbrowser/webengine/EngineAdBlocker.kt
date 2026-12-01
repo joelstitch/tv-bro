@@ -21,6 +21,39 @@ interface EngineAdBlocker {
                     topUrl: Uri?): Boolean
 
     /**
+     * The redirect resource of a request [shouldBlock] blocks (`$redirect` of uBlock Origin): the name of the
+     * resource to answer it with (an app asset), or null to answer it with nothing (a blank response). Engines
+     * that serve resources only ask for requests they block; others need not ([null]).
+     *
+     * @param type the type of the request as the WebExtensions API names it (GeckoView); null when the
+     *  engine does not tell (WebView)
+     * @param acceptHeader the Accept header, for engines that do not tell the type
+     * @param documentUrl the page or frame that made the request; null if not known
+     * @param topUrl the page of the tab, whose site settings apply; null if not known
+     */
+    fun redirectResource(url: Uri, type: String?, acceptHeader: String?, isMainFrame: Boolean, documentUrl: Uri?,
+                         topUrl: Uri?): String? = null
+
+    /**
+     * The scriptlets of a page or frame at [documentUrl] in the tab of [topUrl] (whose site setting applies),
+     * to inject at the start of its document: the name of each and its raw argument text (the script of the
+     * page parses it, as uBlock Origin does).
+     */
+    fun scriptlets(documentUrl: Uri, topUrl: Uri?): List<Scriptlet> = emptyList()
+
+    /**
+     * The procedural cosmetic filters of a page or frame at [documentUrl], compiled (each is the JSON object
+     * of uBlock Origin the script of the page applies, or a plain selector).
+     */
+    fun procedural(documentUrl: Uri, topUrl: Uri?): List<String> = emptyList()
+
+    /**
+     * Adds a filter of the user (of the element picker, or typed in the settings) to their own list, and
+     * rebuilds the engine. Whether the line is a filter of a kind the app can apply.
+     */
+    fun addUserFilter(text: String): Boolean = false
+
+    /**
      * Whether to block a window (tab) a page opens at [url] (`$popup` filters): asked with the first address of
      * the window, which an engine knows only when it loads (WebView, a window opened at about:blank).
      *
@@ -56,3 +89,6 @@ data class PageHidingStyles(val css: String, val generic: Boolean) {
         val NONE = PageHidingStyles("", false)
     }
 }
+
+/** A scriptlet to inject into a page, see [EngineAdBlocker.scriptlets] */
+data class Scriptlet(val name: String, val args: String)

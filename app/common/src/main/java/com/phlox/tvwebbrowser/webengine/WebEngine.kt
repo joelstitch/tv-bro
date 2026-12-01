@@ -38,6 +38,14 @@ interface WebEngine {
     fun zoomOut()
     fun zoomBy(zoomBy: Float)
     fun evaluateJavascript(script: String)
+
+    /**
+     * Starts the element picker of the ad blocker on the page shown: the user picks an element with the
+     * mouse cursor and the app offers the filters that hide it. Engines without it (or pages it does not
+     * apply to) do nothing.
+     */
+    fun startElementPicker() {}
+
     fun setNetworkAvailable(connected: Boolean)
     fun getView(): View?
     @Throws(Exception::class)

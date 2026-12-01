@@ -25,12 +25,15 @@ class ListMeta(
 )
 
 /**
- * The lists the user turned on, the address of their own list, and the [ListMeta] of each list, kept in a
- * JSON file written atomically. Not thread-safe: [AdBlockService] uses it under its lock.
+ * The lists the user turned on, the address of their own list, the [ListMeta] of each list, and the filters
+ * the user made with the element picker or typed in the settings ([userFilters]), kept in a JSON file written
+ * atomically. Not thread-safe: [AdBlockService] uses it under its lock.
  */
 class FilterListsStore(private val file: File, private val language: String) {
     val enabled = LinkedHashSet<String>()
     var customUrl = ""
+    /** The filters of the user themselves ([FilterListCatalog.USER]), in the order they were added */
+    val userFilters = ArrayList<String>()
     private val metas = HashMap<String, ListMeta>()
 
     fun meta(id: String): ListMeta = metas.getOrPut(id) { ListMeta() }
@@ -50,6 +53,7 @@ class FilterListsStore(private val file: File, private val language: String) {
         enabled.clear()
         metas.clear()
         customUrl = ""
+        userFilters.clear()
         val json = try {
             if (file.exists()) JSONObject(file.readText()) else null
         } catch (e: Exception) {
@@ -64,6 +68,8 @@ class FilterListsStore(private val file: File, private val language: String) {
             val ids = json.getJSONArray("enabled")
             for (i in 0 until ids.length()) enabled += ids.getString(i)
             customUrl = json.optString("customUrl")
+            val user = json.optJSONArray("userFilters")
+            if (user != null) for (i in 0 until user.length()) userFilters += user.getString(i)
             val lists = json.optJSONObject("lists") ?: JSONObject()
             for (id in lists.keys()) {
                 metas[id] = ListUpdates.metaOf(lists.getJSONObject(id))
@@ -80,7 +86,8 @@ class FilterListsStore(private val file: File, private val language: String) {
         for ((id, m) in metas) {
             lists.put(id, ListUpdates.toJson(m))
         }
-        val json = JSONObject().put("enabled", JSONArray(enabled.toList())).put("customUrl", customUrl).put("lists", lists)
+        val json = JSONObject().put("enabled", JSONArray(enabled.toList())).put("customUrl", customUrl)
+            .put("userFilters", JSONArray(userFilters.toList())).put("lists", lists)
         try {
             file.parentFile?.mkdirs()
             val temp = File(file.parentFile, file.name + ".tmp")

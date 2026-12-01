@@ -54,6 +54,7 @@ import androidx.webkit.WebViewFeature
 import com.phlox.tvwebbrowser.AppContext
 import com.phlox.tvwebbrowser.net.AppProxy
 import com.phlox.tvwebbrowser.Config
+import com.phlox.tvwebbrowser.browser.adblock.RedirectResources
 import com.phlox.tvwebbrowser.webengine.SiteBlockPage
 import com.phlox.tvwebbrowser.webengine.SiteBlock
 import com.phlox.tvwebbrowser.webengine.EngineSiteFilter
@@ -68,6 +69,8 @@ import com.phlox.tvwebbrowser.utils.DPADNavigationEventsAdapter
 import com.phlox.tvwebbrowser.webengine.ErrorPageTemplate
 import com.phlox.tvwebbrowser.webengine.LoadErrorKind
 import com.phlox.tvwebbrowser.webengine.LoadErrorPage
+import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.UUID
 
@@ -120,13 +123,14 @@ open class WebViewEx(context: Context, val callback: Callback, val jsInterface: 
     private var pendingErrorPage: PendingErrorPage? = null
     /** The url and the threat type of the last Safe Browsing hit of the main frame, for its error page */
     private var safeBrowsingThreat: Pair<String, Int>? = null
-    private val uiHandler = Handler(Looper.getMainLooper())
+    internal val uiHandler = Handler(Looper.getMainLooper())
     private val config = AppContext.provideConfig()
     private val siteViewUserAgent = SiteViewUserAgent(this)
     private val pageZoom = WebViewPageZoom(this)
     private val mediaControls = WebViewMediaControls(this, WebViewProfiles.cookieManager(profile), { callback.onMediaStateChanged(it) },
         { callback.onPageVideosChanged(it) }, { callback.onMediaVideoChanged(it) })
     private val elementHiding = WebViewElementHiding(this) { requestPageUrl ?: currentOriginalUrl }
+    private val elementPicker = WebViewElementPicker(this)
 
     init {
         //Widevine of sites that ask for more than the L3 of WebView
@@ -495,8 +499,13 @@ open class WebViewEx(context: Context, val callback: Callback, val jsInterface: 
                 val page = if (isMainFrame) request.url else requestPageUrl ?: currentPageUrl
                 val ad = blocker.shouldBlock(request.url, null, request.requestHeaders["Accept"], isMainFrame, page, page)
                 return if (ad) {
-                    uiHandler.post { callback.onBlockedAd(request.url) }
-                    blockedResponse()
+                    //`$redirect` answers a blocked request with a resource of the app (a script, an empty
+                    //picture…); a page is never redirected, and a token the app does not have falls back
+                    val redirect = if (isMainFrame) null else blocker.redirectResource(request.url, null,
+                        request.requestHeaders["Accept"], isMainFrame, page, page)
+                    val response = redirect?.let(::redirectResponse)
+                    if (response == null) uiHandler.post { callback.onBlockedAd(request.url) }
+                    response ?: blockedResponse()
                 } else super.shouldInterceptRequest(view, request)
             }
 
@@ -693,6 +702,25 @@ open class WebViewEx(context: Context, val callback: Callback, val jsInterface: 
         return response
     }
 
+    /**
+     * The answer to a blocked request with `$redirect`: the resource of the [token] from the assets of the
+     * app (see [RedirectResources]); null for a token the app does not have (then the request is answered as
+     * blocked). The `empty` resource is an empty response.
+     */
+    private fun redirectResponse(token: String): WebResourceResponse? {
+        val resource = RedirectResources.find(token) ?: return null
+        val mime = resource.mime.ifEmpty { "text/plain" }
+        val stream = if (resource.file == null) ByteArrayInputStream(ByteArray(0)) else try {
+            context.assets.open("adblock_resources/" + resource.file)
+        } catch (e: IOException) {
+            Log.w(TAG, "No redirect resource ${resource.file}", e)
+            return null
+        }
+        return WebResourceResponse(mime, "utf-8", stream).apply {
+            responseHeaders = mapOf("Cache-Control" to "no-store")
+        }
+    }
+
     private fun showCertificateErrorPage(error: SslError) {
         callback.onPageCertificateError(error.url)
         lastSSLError = error
@@ -716,6 +744,9 @@ open class WebViewEx(context: Context, val callback: Callback, val jsInterface: 
 
     /** Tells the zoom of the page relative to its width once a zoom just started has settled */
     fun visualZoom(callback: (Double?) -> Unit) = pageZoom.visualZoom(callback)
+
+    /** Starts the element picker of the ad blocker on the page shown (nothing on an internal page) */
+    fun startElementPicker() = elementPicker.start()
 
     override fun loadUrl(url: String) {
         when {

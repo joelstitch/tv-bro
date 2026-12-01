@@ -6,6 +6,7 @@ import com.phlox.tvwebbrowser.Config
 import com.phlox.tvwebbrowser.adblock.AdblockFormatException
 import com.phlox.tvwebbrowser.adblock.FilterCompiler
 import com.phlox.tvwebbrowser.adblock.FilterEngine
+import com.phlox.tvwebbrowser.adblock.parser.FilterParser
 import com.phlox.tvwebbrowser.adblock.psl.PublicSuffixList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Locale
 import java.util.zip.CRC32
@@ -45,6 +47,8 @@ class AdBlockService(
     private val fetcher: ListFetcher = HttpListFetcher(),
     private val now: () -> Long = System::currentTimeMillis,
     language: String = Locale.getDefault().language,
+    /** Compiles the procedural cosmetic filters ([ProceduralCompiler]); null: leave them out (tests) */
+    private val proceduralCompiler: ProceduralCompiler? = null,
 ) {
     data class ListState(
         val id: String, val title: String, val enabled: Boolean,
@@ -60,6 +64,8 @@ class AdBlockService(
         /** The lists of the catalog, then the user's own list if it has an address */
         val lists: List<ListState> = emptyList(),
         val customUrl: String = "",
+        /** The filters of the user themselves (the element picker, the settings), in their order */
+        val userFilters: List<String> = emptyList(),
         /** The filters of the engine; 0 without one */
         val filters: Int = 0,
         /** The filters of the enabled lists that are not supported */
@@ -166,6 +172,33 @@ class AdBlockService(
         if (trimmed.isNotEmpty()) updateLocked(force = true, only = FilterListCatalog.CUSTOM) else rebuild()
     }
 
+    /**
+     * Adds the [text] to the filters of the user (of the element picker, or typed in the settings) and
+     * rebuilds the engine in the background. Whether the line was a filter the app can apply.
+     */
+    fun addUserFilter(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || FilterParser().parse(trimmed) == null) return false
+        launchLocked {
+            if (trimmed in store.userFilters) return@launchLocked
+            store.userFilters += trimmed
+            store.save()
+            writeUserList()
+            rebuild()
+        }
+        return true
+    }
+
+    /** Removes the [text] from the filters of the user and rebuilds the engine in the background */
+    fun removeUserFilter(text: String) {
+        launchLocked {
+            if (!store.userFilters.remove(text)) return@launchLocked
+            store.save()
+            writeUserList()
+            rebuild()
+        }
+    }
+
     private fun launchLocked(block: suspend () -> Unit): Job = scope.launch(Dispatchers.IO) {
         loaded.await()
         lock.withLock { block() }
@@ -195,7 +228,7 @@ class AdBlockService(
         }
     }
 
-    private fun updateLocked(force: Boolean, only: String?): Boolean {
+    private suspend fun updateLocked(force: Boolean, only: String?): Boolean {
         setUpdating(true)
         var ok = true
         var downloaded = false
@@ -212,6 +245,8 @@ class AdBlockService(
                         meta.lastModified.takeIf { file.exists() }, temp)
                     if (result is ListFetcher.Result.Downloaded) {
                         ListUpdates.checkList(temp)
+                        //the lists of uBlock Origin are published as entry files with their sublists included
+                        ListPreprocessor.expand(temp, source.url, fetcher)
                         ListUpdates.replace(temp, file)
                         meta.etag = result.etag
                         meta.lastModified = result.lastModified
@@ -235,7 +270,8 @@ class AdBlockService(
         return ok
     }
 
-    private fun rebuild() {
+    /** Builds the engine of the lists (under the lock; the procedural compilation may take seconds) */
+    private suspend fun rebuild() {
         val sources = availableSources()
         if (sources.isEmpty()) {
             engine = null
@@ -256,7 +292,12 @@ class AdBlockService(
                 meta.skipped = stats.skippedTotal
                 meta.expiresHours = stats.expiresHours
             }
-            val built = compiler.build(psl, fingerprint())
+            val procedural = compiler.proceduralSelectors()
+            var built = compiler.build(psl, fingerprint())
+            if (procedural.isNotEmpty() && proceduralCompiler != null) {
+                val compiled = proceduralCompiler.compile(procedural)
+                built = built.withCompiledProcedurals(compiled)
+            }
             try {
                 built.writeTo(engineFile)
             } catch (e: IOException) {
@@ -274,21 +315,66 @@ class AdBlockService(
         publish()
     }
 
-    /** The enabled lists that were downloaded */
-    private fun availableSources() = store.enabledSources().filter { listFile(it.id).exists() }
+    /** The enabled lists that were downloaded, and the filters of the user themselves when there are some */
+    private fun availableSources(): List<FilterListInfo> {
+        val sources = store.enabledSources().filter { listFile(it.id).exists() }.toMutableList()
+        if (listFile(FilterListCatalog.USER).exists()) {
+            sources += FilterListInfo(FilterListCatalog.USER, "My filters", "")
+        }
+        return sources
+    }
 
     /** Of the compiler and of the files of the lists the engine is built of */
     private fun fingerprint(): Long {
         val key = StringBuilder("compiler ").append(FilterCompiler.VERSION)
         for (source in availableSources()) {
             val file = listFile(source.id)
-            key.append('|').append(source.id).append(' ').append(source.url).append(' ').append(file.length())
-                .append(' ').append(file.lastModified())
+            key.append('|').append(source.id).append(' ').append(source.url).append(' ')
+            if (source.id == FilterListCatalog.USER) {
+                //the user's filters are written by the app: a same-size rewrite must rebuild the engine too
+                key.append("content ").append(fileCrc(file))
+            } else {
+                key.append(file.length()).append(' ').append(file.lastModified())
+            }
         }
         val text = key.toString()
         val crc = CRC32()
         crc.update(text.toByteArray())
         return (text.hashCode().toLong() shl 32) xor crc.value
+    }
+
+    private fun fileCrc(file: File): Long {
+        val crc = CRC32()
+        file.inputStream().use { input ->
+            val bytes = ByteArray(16 * 1024)
+            var read = input.read(bytes)
+            while (read > 0) {
+                crc.update(bytes, 0, read)
+                read = input.read(bytes)
+            }
+        }
+        return crc.value
+    }
+
+    /** The file of the filters of the user, written as a list (under the lock, before a build) */
+    private fun writeUserList() {
+        val file = listFile(FilterListCatalog.USER)
+        if (store.userFilters.isEmpty()) {
+            file.delete()
+            return
+        }
+        listsDir.mkdirs()
+        val temp = File(listsDir, FilterListCatalog.USER + ".txt.tmp")
+        try {
+            FileOutputStream(temp).use { out ->
+                out.write("! My filters\n".toByteArray())
+                for (filter in store.userFilters) out.write((filter + "\n").toByteArray())
+                out.fd.sync()
+            }
+            ListUpdates.replace(temp, file)
+        } catch (e: IOException) {
+            Log.e(TAG, "Can not write the list of the user's filters", e)
+        }
     }
 
     private fun listFile(id: String) = File(listsDir, "$id.txt")
@@ -313,6 +399,7 @@ class AdBlockService(
         val available = enabled.filter { listFile(it.id).exists() }.map { store.meta(it.id) }
         statusFlow.value = Status(
             loaded = loaded.isCompleted, updating = updating, lists = lists, customUrl = store.customUrl,
+            userFilters = store.userFilters.toList(),
             filters = engine?.filterCount ?: 0, skipped = available.sumOf { it.skipped },
             lastUpdate = enabled.maxOfOrNull { store.meta(it.id).lastSuccess } ?: 0,
         )

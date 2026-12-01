@@ -7,14 +7,16 @@ import android.webkit.WebView
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.phlox.tvwebbrowser.webengine.WebEngineFactory
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * Element hiding of the ad blocker in a WebView: `element_hiding.js` runs at the start of every document of
  * every frame (DOCUMENT_START_SCRIPT), or else in the main frame when the page starts and when it finishes.
- * It asks the `TVBroHiding` bridge synchronously, so the CSS of the page is there before its elements show.
- * WebView runs no such script in frames of about:blank and about:srcdoc: the script of their page hides
- * their elements (with the selectors of that page).
+ * It asks the `TVBroHiding` bridge synchronously, so the CSS of the page is there before its elements show,
+ * and runs the scriptlets of uBlock Origin first (the `scriptlets.js` bundle, which the page scripts run
+ * after). WebView runs no such script in frames of about:blank and about:srcdoc: the script of their page
+ * hides their elements (with the selectors of that page).
  * The bridge runs on a thread of WebView; [topUrl] gives the page of the tab for frames, whose site setting
  * applies (the top frame is the page itself: [topUrl] may still be the previous page there).
  */
@@ -23,25 +25,46 @@ internal class WebViewElementHiding(private val webView: WebView, private val to
 
     init {
         webView.addJavascriptInterface(Bridge(), BRIDGE)
-        if (documentStart) WebViewCompat.addDocumentStartJavaScript(webView, script(webView.context), setOf("*"))
+        if (documentStart) {
+            //the scriptlets first: element_hiding.js runs them before the scripts of the page
+            WebViewCompat.addDocumentStartJavaScript(webView, scriptletsScript(webView.context), setOf("*"))
+            WebViewCompat.addDocumentStartJavaScript(webView, script(webView.context), setOf("*"))
+        }
     }
 
-    /** Without document start scripts the script runs at both (it starts once per document) */
+    /** Without document start scripts the scripts run at both (they start once per document) */
     fun onPageStarted() {
-        if (!documentStart) webView.evaluateJavascript(script(webView.context), null)
+        if (!documentStart) {
+            webView.evaluateJavascript(scriptletsScript(webView.context), null)
+            webView.evaluateJavascript(script(webView.context), null)
+        }
     }
 
     fun onPageFinished() {
         if (!documentStart) webView.evaluateJavascript(script(webView.context), null)
     }
 
-    /** What the script asks; any page can call it, it only tells the CSS of a page */
+    /** What the script asks; any page can call it, it only tells the CSS and the rules of a page */
     private inner class Bridge {
         @JavascriptInterface
         fun styles(url: String?, top: Boolean): String {
             val blocker = WebEngineFactory.adBlocker
-            val styles = if (blocker == null || url == null) null else Uri.parse(url).let { blocker.hidingStyles(it, page(it, top)) }
-            return JSONObject().put("css", styles?.css ?: "").put("generic", styles?.generic ?: false).toString()
+            val json = JSONObject().put("css", "").put("generic", false)
+            if (blocker != null && url != null) {
+                val document = Uri.parse(url)
+                val page = page(document, top)
+                val styles = blocker.hidingStyles(document, page)
+                json.put("css", styles.css).put("generic", styles.generic)
+                val scriptlets = blocker.scriptlets(document, page)
+                if (scriptlets.isNotEmpty()) {
+                    val array = JSONArray()
+                    for (rule in scriptlets) array.put(JSONObject().put("name", rule.name).put("args", rule.args))
+                    json.put("scriptlets", array)
+                }
+                val procedural = blocker.procedural(document, page)
+                if (procedural.isNotEmpty()) json.put("procedural", JSONArray(procedural))
+            }
+            return json.toString()
         }
 
         @JavascriptInterface
@@ -75,5 +98,13 @@ internal class WebViewElementHiding(private val webView: WebView, private val to
                     frames: true
                 });
             })();""").also { script = it }
+
+        /** The library of the scriptlets of uBlock Origin, cached (it only defines its functions) */
+        private var scriptletsScript: String? = null
+
+        private fun scriptletsScript(context: Context): String =
+            scriptletsScript ?: ("(function () {\n" +
+                    context.assets.open("scriptlets.js").bufferedReader().use { it.readText() } +
+                    "\n})();").also { scriptletsScript = it }
     }
 }

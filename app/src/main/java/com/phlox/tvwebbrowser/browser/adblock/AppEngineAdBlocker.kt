@@ -7,6 +7,7 @@ import com.phlox.tvwebbrowser.adblock.ResourceType
 import com.phlox.tvwebbrowser.data.HostConfigRepository
 import com.phlox.tvwebbrowser.webengine.EngineAdBlocker
 import com.phlox.tvwebbrowser.webengine.PageHidingStyles
+import com.phlox.tvwebbrowser.webengine.Scriptlet
 
 /**
  * What the engines ask ([com.phlox.tvwebbrowser.webengine.WebEngineFactory.adBlocker]): the engine of the
@@ -41,6 +42,34 @@ class AppEngineAdBlocker(
         return engine.match(urlString, url.host!!, opener?.toString(), opener?.host, ResourceType.POPUP) == MatchResult.BLOCK ||
                 engine.matchNavigation(urlString, url.host!!, opener?.toString(), opener?.host) == MatchResult.BLOCK
     }
+
+    override fun redirectResource(url: Uri, type: String?, acceptHeader: String?, isMainFrame: Boolean,
+                                  documentUrl: Uri?, topUrl: Uri?): String? {
+        if (isMainFrame) return null //a page is never answered with a redirect resource
+        val engine = service.engine ?: return null
+        if (!isEnabledOn(if (isMainFrame) url else topUrl ?: documentUrl)) return null
+        val host = url.host ?: return null
+        val types = if (type != null) ResourceType.fromWebExtension(type) else
+            ResourceType.guessFromAccept(acceptHeader, url.toString(), isMainFrame)
+        val page = if (isMainFrame) url else pageOf(documentUrl, topUrl)
+        return engine.redirect(url.toString(), host, page?.toString(), page?.host, types)
+    }
+
+    override fun scriptlets(documentUrl: Uri, topUrl: Uri?): List<Scriptlet> {
+        val engine = service.engine ?: return emptyList()
+        if (!isEnabledOn(topUrl ?: documentUrl)) return emptyList()
+        val page = pageOf(documentUrl, topUrl)?.takeIf(::isWebUrl) ?: return emptyList()
+        return engine.hidingScriptlets(page.toString(), page.host!!).map { Scriptlet(it.name, it.args) }
+    }
+
+    override fun procedural(documentUrl: Uri, topUrl: Uri?): List<String> {
+        val engine = service.engine ?: return emptyList()
+        if (!isEnabledOn(topUrl ?: documentUrl)) return emptyList()
+        val page = pageOf(documentUrl, topUrl)?.takeIf(::isWebUrl) ?: return emptyList()
+        return engine.hidingProcedural(page.toString(), page.host!!)
+    }
+
+    override fun addUserFilter(text: String): Boolean = service.addUserFilter(text)
 
     override fun shouldCancelNavigation(url: Uri, pageUrl: Uri?): Boolean {
         val engine = service.engine ?: return false
