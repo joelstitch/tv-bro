@@ -105,5 +105,32 @@
     "name": "Search engine logos",
     "license": "Trademarks of their owners",
     "note": "The logos of Google, Bing, Yahoo!, DuckDuckGo, Yandex and Startpage on the home page are trademarks of their owners. They are used only to show which search engine is chosen; TV Bro is not affiliated with or endorsed by them."
+  },
+  {
+    "id": "ublock-origin",
+    "name": "uBlock Origin",
+    "license": "GNU General Public License 3.0",
+    "licenseFile": "gpl-3.0.txt",
+    "copyright": "Copyright 2014-present Raymond Hill",
+    "url": "https://github.com/gorhill/uBlock",
+    "note": "The scriptlets, the procedural cosmetic filter engine and the element picker of the ad blocker, and the redirect resources it answers ads with. Adapted and bundled by tools/ublock."
+  },
+  {
+    "id": "uassets",
+    "name": "uBlock Origin filter lists (uAssets)",
+    "license": "GNU General Public License 3.0",
+    "licenseFile": "gpl-3.0.txt",
+    "copyright": "Copyright The uBlock Origin authors and its filter list maintainers",
+    "url": "https://github.com/uBlockOrigin/uAssets",
+    "note": "The filter lists of the ad blocker (uBlock filters, Privacy, Annoyances, Badware risks, Quick fixes, Unbreak). They are not in the app: it downloads them from the internet."
+  },
+  {
+    "id": "csstree",
+    "name": "CSSTree",
+    "license": "MIT License",
+    "licenseFile": "mit-csstree.txt",
+    "copyright": "Copyright (C) 2016-2022 by Roman Dvornov",
+    "url": "https://github.com/csstree/csstree",
+    "note": "The selector parser of the compiler of the procedural cosmetic filters (in ublock_compiler.js)."
   }
 ]
