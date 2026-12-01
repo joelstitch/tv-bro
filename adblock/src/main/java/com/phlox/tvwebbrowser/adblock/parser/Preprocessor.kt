@@ -117,7 +117,9 @@ object Preprocessor {
                     val frame = frames.removeLastOrNull() ?: continue
                     active = frame.parent
                 }
-                else -> {} // !#include and the like: the download side handles them; other directives too
+                //not a branch directive (an `!#include`, which the download side of the app handles, or
+                //something unknown): a line like any other
+                else -> if (active) onLine(line)
             }
         }
     }
